@@ -1,0 +1,5 @@
+- **api_key** — required (set in **Advanced** in the dialog)
+- **output_mode** — `text`, `image`, or `tts`
+- **model** — chat model id (text mode), e.g. `gpt-5.4-mini`
+- **image_model** — image model id, e.g. `gpt-image-2`
+- **tts_voice** — OpenAI TTS voice, e.g. `alloy`

@@ -1,0 +1,10 @@
+{
+  "api_key": "",
+  "input_field": "Front",
+  "output_field": "Back",
+  "output_mode": "text",
+  "instructions": "Write appropriate content for the output field.",
+  "model": "gpt-5.4-mini",
+  "image_model": "gpt-image-2",
+  "tts_voice": "alloy"
+}
