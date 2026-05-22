@@ -27,7 +27,3 @@ Restart Anki. The add-on appears as **Cards GPT (Simple)** under Tools → Add-o
 | **Text** | AI text in the output field |
 | **Image** | `<img src="…">` in the output field |
 | **Audio** | `[sound:….mp3]` from the **input** text |
-
-## Local dev
-
-Copy `config.local.json.example` → `config.local.json` (gitignored) for an API key without using Anki’s config UI.
