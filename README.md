@@ -1,15 +1,50 @@
 # Cards GPT (Simple)
 
-A **minimal** Anki add-on: pick input/output fields, choose text / image / audio, run from the browser. No prompts map, no DAG, no subscription — just OpenAI and your API key.
+A **minimal** Anki add-on: pick input/output fields, choose text / image / audio, run from the browser. No prompts map, no DAG, no subscription — just your OpenAI API key.
 
-## Install
+**Requires Anki 2.1 (Qt6)** and an [OpenAI API key](https://platform.openai.com/api-keys) (usage is billed by OpenAI).
+
+## Install (AnkiWeb) — recommended
+
+1. In Anki: **Tools → Add-ons → Get Add-ons…**
+2. Paste the add-on code: `____________` *(fill in after your AnkiWeb listing is approved)*
+3. Restart Anki.
+4. Set your API key: **Tools → Add-ons → Cards GPT (Simple) → Config**, or **Advanced** in **Process cards with GPT…**
+
+## Manual install (GitHub)
+
+No build step. Copy the add-on folder into Anki’s add-ons directory.
+
+1. **Tools → Add-ons → View Files** in Anki (opens the `addons21` folder). Go up one level if you land inside another add-on.
+2. Clone or download this repo:
 
 ```bash
-ln -s /path/to/cards-gpt-minimal \
+git clone https://github.com/bchkv/cards-gpt-minimal.git
+```
+
+3. Copy the project into `addons21` as its own folder (folder name can be anything; e.g. `cards_gpt_simple`):
+
+```bash
+cp -R cards-gpt-minimal \
   "$HOME/Library/Application Support/Anki2/addons21/cards_gpt_simple"
 ```
 
-Restart Anki. The add-on appears as **Cards GPT (Simple)** under Tools → Add-ons.
+On Windows, use `%APPDATA%\Anki2\addons21\`. On Linux, `~/.local/share/Anki2/addons21/`.
+
+4. Restart Anki. Set your API key in **Config** or **Advanced** (see above).
+
+**Developers:** use `ln -s` instead of `cp -R` if you want Anki to load your git checkout directly.
+
+### Package for AnkiWeb (maintainers)
+
+From the repo root:
+
+```bash
+chmod +x scripts/package.sh
+./scripts/package.sh
+```
+
+This writes `dist/cards-gpt-simple-<version>.ankiaddon` (flat zip, no top-level folder, no `__pycache__`). Upload that file at [ankiweb.net/shared/addons](https://ankiweb.net/shared/addons/). Listing copy for the upload form is in `ankiweb.md`.
 
 ## Use
 

@@ -38,6 +38,12 @@ TTS_VOICES = ("alloy", "echo", "fable", "onyx", "nova", "shimmer")
 
 MODE_PROGRESS_LABEL = {"text": "text", "image": "images", "tts": "audio"}
 
+HELP_TEXT_READY = (
+    "Reads the input field and fills the output field using your instructions."
+)
+HELP_TEXT_NEEDS_KEY = "Enter your OpenAI API key in Advanced to continue."
+API_KEY_HIGHLIGHT_STYLE = "QLineEdit { border: 2px solid #c9a227; }"
+
 
 def run_on_main(work: Callable[[], Any]) -> None:
     if mw:
@@ -328,6 +334,8 @@ def pick_run_options(col, card_ids: list, parent) -> bool:
         return "text"
 
     def refresh_mode_ui() -> None:
+        if not api_key_edit.text().strip():
+            return
         mode = selected_mode()
         is_tts = mode == "tts"
         is_text = mode == "text"
@@ -430,17 +438,11 @@ def pick_run_options(col, card_ids: list, parent) -> bool:
     advanced_layout.addRow(system_label, system_edit)
     advanced_layout.addRow(restore_advanced_btn)
 
-    if not cfg.get("api_key"):
-        advanced_toggle.setChecked(True)
-
     help_frame = QFrame(dialog)
     help_frame.setFrameShape(QFrame.Shape.StyledPanel)
     help_layout = QHBoxLayout(help_frame)
     help_layout.setContentsMargins(8, 6, 8, 6)
-    help_label = QLabel(
-        "Reads the input field and fills the output field using your instructions.",
-        help_frame,
-    )
+    help_label = QLabel(HELP_TEXT_READY, help_frame)
     help_label.setWordWrap(True)
     help_font = QFont(help_label.font())
     help_font.setPointSize(max(help_font.pointSize() - 2, 8))
@@ -466,8 +468,35 @@ def pick_run_options(col, card_ids: list, parent) -> bool:
     buttons.accepted.connect(dialog.accept)
     buttons.rejected.connect(dialog.reject)
     layout.addRow(buttons)
+    ok_button = buttons.button(QDialogButtonBox.StandardButton.Ok)
 
-    refresh_mode_ui()
+    def update_key_ui() -> None:
+        ready = bool(api_key_edit.text().strip())
+        input_combo.setEnabled(ready)
+        output_combo.setEnabled(ready)
+        for radio in mode_radios.values():
+            radio.setEnabled(ready)
+        model_edit.setEnabled(ready)
+        image_model_edit.setEnabled(ready)
+        voice_combo.setEnabled(ready)
+        restore_advanced_btn.setEnabled(ready)
+        system_label.setEnabled(ready)
+        ok_button.setEnabled(ready)
+        advanced_toggle.setEnabled(ready)
+        help_label.setText(HELP_TEXT_READY if ready else HELP_TEXT_NEEDS_KEY)
+        if ready:
+            api_key_edit.setStyleSheet("")
+            refresh_mode_ui()
+        else:
+            api_key_edit.setStyleSheet(API_KEY_HIGHLIGHT_STYLE)
+            instructions_edit.setEnabled(False)
+            system_edit.setEnabled(False)
+            advanced_toggle.setChecked(True)
+            on_advanced_toggled(True)
+            api_key_edit.setFocus()
+
+    api_key_edit.textChanged.connect(update_key_ui)
+    update_key_ui()
 
     if not dialog.exec():
         return False
