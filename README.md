@@ -18,7 +18,7 @@ Restart Anki. The add-on appears as **Cards GPT (Simple)** under Tools → Add-o
 1. Input and output fields  
 2. Output type (Text / Image / Audio)  
 3. Instructions (what to generate)  
-4. **Advanced** only for API key and model names  
+4. **Advanced** — API key, chat/image models, TTS voice, system prompt  
 
 ## Output types
 

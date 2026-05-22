@@ -1,6 +1,5 @@
 import base64
 import json
-import os
 import re
 import urllib.error
 import urllib.request
@@ -93,10 +92,6 @@ def config() -> dict:
         cfg["system_prompt"] = system_prompt_from_config(cfg)
         cfg.setdefault("model", "gpt-5.4-mini")
         cfg.setdefault("output_mode", "text")
-    local_path = os.path.join(os.path.dirname(__file__), "config.local.json")
-    if os.path.exists(local_path):
-        with open(local_path, encoding="utf-8") as f:
-            cfg.update(json.load(f))
     return cfg
 
 
