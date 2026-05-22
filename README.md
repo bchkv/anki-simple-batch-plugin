@@ -4,6 +4,16 @@ A **minimal** Anki add-on: pick input/output fields, choose text / image / audio
 
 **Requires Anki 2.1 (Qt6)** and an [OpenAI API key](https://platform.openai.com/api-keys) (usage is billed by OpenAI).
 
+## Screenshots
+
+**Text** — fill a field from another (e.g. term → definition):
+
+![Text generation example](media/text-example.png)
+
+**Image** — generate an illustration into a field:
+
+![Image generation example](media/image-example.png)
+
 ## Install (AnkiWeb) — recommended
 
 1. In Anki: **Tools → Add-ons → Get Add-ons…**
