@@ -211,7 +211,6 @@ def generate_text(input_text: str, cfg: dict) -> str:
         "chat/completions",
         {
             "model": cfg["model"],
-            "temperature": 0,
             "messages": [
                 {"role": "system", "content": system_prompt_from_config(cfg)},
                 {"role": "user", "content": user_prompt},
