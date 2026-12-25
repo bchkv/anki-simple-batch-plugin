@@ -26,15 +26,12 @@ class Settings:
     term: str
     audio: str
     example: str | None
-    voices: tuple[str, ...]
 
     def validate(self) -> None:
         if not self.term or not self.audio:
             raise ValueError("Choose a term field and an audio field.")
         if self.term == self.audio or self.example in (self.term, self.audio):
             raise ValueError("Choose a different field for each role.")
-        if not self.voices or not set(self.voices).issubset(VOICES):
-            raise ValueError("Select at least one voice.")
 
 
 @dataclass
@@ -80,10 +77,10 @@ def speech_parts(html: str) -> list[str]:
     return [" ".join(line.split()) for line in lines if line.strip()]
 
 
-def voice_for(guid: str, voices: tuple[str, ...]) -> str:
-    # A note's GUID survives sync, sibling cards and changes in selection order.
+def voice_for(guid: str) -> str:
+    # Assign a pseudo-random voice per note, stable across reruns and sibling cards.
     seed = hashlib.sha256(guid.encode()).digest()
-    return voices[int.from_bytes(seed[:8], "big") % len(voices)]
+    return VOICES[int.from_bytes(seed[:8], "big") % len(VOICES)]
 
 
 def _sound_tag(media, voice, data):
@@ -98,7 +95,7 @@ def _voice_note(note, media, settings, speak, progress):
         raise ValueError(f"No text in {settings.term}.")
     example = note[settings.example] if settings.example else ""
     parts = speech_parts(example)
-    voice = voice_for(note.guid, settings.voices)
+    voice = voice_for(note.guid)
 
     # Finish both recordings before changing either field.
     audio = speak(voice, term)

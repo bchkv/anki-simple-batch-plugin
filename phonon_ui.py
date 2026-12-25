@@ -1,72 +1,31 @@
-"""Anki Browser entry point for local Phonon audio."""
+"""Audio settings and background generation for Process cards."""
 
 from dataclasses import asdict
 
 from anki.collection import OpChanges
-from anki.utils import ids2str
 from aqt.operations import CollectionOp
 from aqt.qt import (
-    QCheckBox,
     QComboBox,
-    QDialog,
-    QDialogButtonBox,
-    QFrame,
     QGridLayout,
     QLabel,
     QPalette,
-    Qt,
     QVBoxLayout,
+    QWidget,
+    pyqtSignal,
 )
-from aqt.utils import showInfo, showWarning, tooltip
+from aqt.utils import showInfo, showWarning
 
-from .phonon import VOICES, Progress, Settings, find_uv, process_notes, speech_worker
-
-
-def shared_fields(col, note_ids):
-    # Fetch each note type once, even when the selection contains thousands of notes.
-    mids = col.db.list(
-        f"select distinct mid from notes where id in {ids2str(note_ids)}"
-    )
-    fields = None
-    for mid in mids:
-        names = col.models.field_names(col.models.get(mid))
-        fields = names if fields is None else [f for f in fields if f in names]
-    return fields or []
+from .phonon import Progress, Settings, find_uv, process_notes, speech_worker
 
 
-class PhononDialog(QDialog):
-    def __init__(self, parent, names, count, saved):
-        super().__init__(parent)
-        self.setWindowTitle("Generate audio with Phonon")
-        self.setMinimumWidth(474)
+class PhononPanel(QWidget):
+    changed = pyqtSignal()
+
+    def __init__(self, names, saved):
+        super().__init__()
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 22, 24, 20)
+        layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(10)
-
-        def label(text, size=0, bold=False):
-            widget = QLabel(text)
-            widget.setTextFormat(Qt.TextFormat.PlainText)
-            font = widget.font()
-            font.setPointSizeF(max(10, font.pointSizeF() + size))
-            font.setBold(bold)
-            widget.setFont(font)
-            if size < 0:
-                widget.setForegroundRole(QPalette.ColorRole.PlaceholderText)
-            layout.addWidget(widget)
-            return widget
-
-        def divider():
-            layout.addSpacing(5)
-            rule = QFrame()
-            rule.setFixedHeight(1)
-            rule.setStyleSheet("background: rgba(130, 130, 130, 0.30);")
-            layout.addWidget(rule)
-            layout.addSpacing(5)
-
-        label("Generate audio", 6, True)
-        notes = "1 note" if count == 1 else f"{count:,} notes"
-        label(f"{notes} selected    ·    Phonon 31M    ·    Runs locally", -1)
-        divider()
 
         fields = QGridLayout()
         fields.setHorizontalSpacing(22)
@@ -101,85 +60,36 @@ class PhononDialog(QDialog):
         )
         self.audio = combo("Save term audio to", "audio", "Audio")
         self.example = combo("Read examples from", "example", "Example", optional=True)
-        self.example_hint = label(
-            "Example audio goes after the text in the same field.", -1
+        self.example_hint = QLabel(
+            "Example audio goes after the text in the same field."
         )
-        divider()
-
-        label("US English voices", 1, True)
-        label("One voice per note, shared by the term and examples.", -1)
-        voices = QGridLayout()
-        voices.setVerticalSpacing(12)
-        layout.addLayout(voices)
-        self.checks = {}
-        selected = saved.get("voices") or VOICES
-        for index, name in enumerate(VOICES):
-            check = QCheckBox(name)
-            check.setChecked(name in selected)
-            voices.addWidget(check, index // 3, index % 3)
-            self.checks[name] = check
-        divider()
-
-        self.notice = label("")
-        self.notice.setWordWrap(True)
-        self.notice.setMinimumHeight(2 * self.notice.fontMetrics().lineSpacing())
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
-        )
-        self.generate = buttons.button(QDialogButtonBox.StandardButton.Ok)
-        self.generate.setText("Generate audio")
-        self.generate.setDefault(True)
-        self.generate.setStyleSheet(
-            "QPushButton:enabled { color: white; background: #2563cb; "
-            "border: 1px solid #205aba; border-radius: 6px; padding: 5px 14px; }"
-            "QPushButton:enabled:hover { background: #205aba; }"
-            "QPushButton:enabled:pressed { background: #184a9c; }"
-        )
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        self.example_hint.setForegroundRole(QPalette.ColorRole.PlaceholderText)
+        layout.addWidget(self.example_hint)
         for box in (self.term, self.audio, self.example):
             box.currentIndexChanged.connect(self.refresh)
-        for check in self.checks.values():
-            check.toggled.connect(self.refresh)
         self.refresh()
+
+    def refresh(self):
+        self.example_hint.setVisible(bool(self.example.currentData()))
+        self.changed.emit()
 
     def settings(self):
         return Settings(
             self.term.currentData(),
             self.audio.currentData(),
             self.example.currentData(),
-            tuple(name for name, check in self.checks.items() if check.isChecked()),
         )
 
-    def refresh(self):
+    def notice(self):
         options = self.settings()
-        self.example_hint.setVisible(bool(options.example))
-        try:
-            options.validate()
-        except ValueError as exc:
-            self.notice.setText(str(exc))
-            self.generate.setEnabled(False)
-            return
+        options.validate()
         warning = f"Replaces the contents of “{options.audio}”"
         if options.example:
             warning += f" and the audio in “{options.example}”"
-        self.notice.setText(warning + " on every selected note.")
-        self.generate.setEnabled(True)
+        return warning + " on every selected note."
 
 
-def run_phonon(browser, saved, save_config):
-    note_ids = list(dict.fromkeys(browser.selected_notes()))
-    if not note_ids:
-        tooltip("No notes selected")
-        return
-    names = shared_fields(browser.col, note_ids)
-    if len(names) < 2:
-        showWarning("Select notes with at least two fields in common.", parent=browser)
-        return
-    dialog = PhononDialog(browser, names, len(note_ids), saved)
-    if not dialog.exec():
-        return
+def run_phonon(browser, note_ids, settings, save_config):
     uv = find_uv()
     if not uv:
         showWarning(
@@ -189,8 +99,7 @@ def run_phonon(browser, saved, save_config):
         )
         return
 
-    settings = dialog.settings()
-    save_config({"phonon": asdict(settings)})
+    save_config({"last_mode": "audio", "phonon": asdict(settings)})
     progress = Progress()
     total = len(note_ids)
 

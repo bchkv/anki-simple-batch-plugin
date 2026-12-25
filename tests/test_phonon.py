@@ -24,19 +24,17 @@ class PhononTests(unittest.TestCase):
         )
         self.speak = Mock(return_value=b"term")
         self.progress = Progress()
-        self.settings = Settings("Term", "Audio", "Example", VOICES)
+        self.settings = Settings("Term", "Audio", "Example")
 
     def process(self, *ids):
         return process_notes(self.col, ids, self.settings, self.speak, self.progress)
 
-    def test_invalid_fields_or_voice_pool_prevent_writes(self):
+    def test_invalid_fields_prevent_writes(self):
         self.notes[1] = Note("a", "cup")
         for settings in (
-            Settings("Term", "Term", None, VOICES),
-            Settings("Term", "Audio", "Audio", VOICES),
-            Settings("Term", "Audio", "Term", VOICES),
-            Settings("Term", "Audio", None, ()),
-            Settings("Term", "Audio", None, ("Juniper",)),
+            Settings("Term", "Term", None),
+            Settings("Term", "Audio", "Audio"),
+            Settings("Term", "Audio", "Term"),
         ):
             with self.subTest(settings=settings), self.assertRaises(ValueError):
                 self.settings = settings
@@ -49,11 +47,10 @@ class PhononTests(unittest.TestCase):
             VOICES, ("Harper", "Marlowe", "Zoey", "Hadley", "Brooklyn", "Everly")
         )
         guids = [str(n) for n in range(100)]
-        assigned = {guid: voice_for(guid, VOICES) for guid in guids}
+        assigned = {guid: voice_for(guid) for guid in guids}
         self.assertEqual(set(assigned.values()), set(VOICES))
         for guid in reversed(guids):
-            self.assertEqual(voice_for(guid, VOICES), assigned[guid])
-            self.assertEqual(voice_for(guid, ("Zoey",)), "Zoey")
+            self.assertEqual(voice_for(guid), assigned[guid])
 
     def test_speech_parts_keep_inline_text_and_split_blocks(self):
         html = (
@@ -88,7 +85,7 @@ class PhononTests(unittest.TestCase):
             self.process(1)
             self.assertEqual(note["Audio"], "[sound:term.mp3]")
             self.assertEqual(note["Example"], html + "[sound:examples.mp3]")
-        voice = voice_for(note.guid, VOICES)
+        voice = voice_for(note.guid)
         self.assertEqual(
             self.speak.call_args_list,
             [
@@ -121,11 +118,11 @@ class PhononTests(unittest.TestCase):
         self.assertEqual(self.speak.call_count, 2)
 
     def test_examples_can_be_disabled(self):
-        self.settings = Settings("Term", "Audio", None, ("Zoey",))
+        self.settings = Settings("Term", "Audio", None)
         example = "Time for tea. [sound:original.mp3]"
         self.notes[1] = Note("abc", "tea", example=example)
         self.process(1)
-        self.speak.assert_called_once_with("Zoey", ["tea"])
+        self.speak.assert_called_once_with(voice_for("abc"), ["tea"])
         self.assertEqual(self.saved[0]["Example"], example)
 
     def test_empty_term_does_not_overwrite_media_or_stop_batch(self):

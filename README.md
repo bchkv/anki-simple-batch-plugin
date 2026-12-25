@@ -1,23 +1,24 @@
 # Cards GPT (Simple)
 
-An Anki desktop add-on for generating local US English speech with Phonon, plus text and images with OpenAI. Search in **Browse**, select the notes or cards you want, then right-click. Both actions work on the selection, with one update per note even if you selected multiple cards from it.
+Search in Anki’s **Browse** window, select notes or cards, then right-click **Process cards…**. Choose **Text**, **Image** or **Audio** in the same dialog. Each selected note is processed once, even if you selected multiple cards from it.
 
-## Generate audio with Phonon…
+The dialog remembers the last mode you ran. With no saved mode or OpenAI key, it opens on Audio. You can switch modes without losing draft instructions or field choices while the dialog is open.
 
-Install [uv](https://docs.astral.sh/uv/getting-started/installation/) once. On macOS with Homebrew, run `brew install uv`. The first run downloads Python 3.12 if needed, the speech dependencies, the [Phonon 31M English model](https://huggingface.co/gradium/phonon-31m-en) and the voices you use. Allow about 100 MB for the model and voices. The add-on runs speech synthesis locally without an API key or per-clip fees. Note text stays on your computer.
+## Audio
 
-<img src="media/phonon-example.png" width="474" alt="Phonon audio settings with term, audio and example fields and six US voices" />
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/) once. On macOS with Homebrew, run `brew install uv`. The first run downloads Python 3.12 if needed, the speech dependencies, the [Phonon 31M English model](https://huggingface.co/gradium/phonon-31m-en) and its supporting files. Allow about 100 MB for the model files. The add-on runs speech synthesis locally without an API key or per-clip fees. Note text stays on your computer.
+
+<img src="media/phonon-example.png" width="504" alt="Process cards in Audio mode, with term, audio and example fields" />
 
 1. Choose the field containing the word or phrase, then a **dedicated audio field**. The entire contents of that destination will be replaced with a new `[sound:…mp3]` reference for each successfully processed note, regardless of the previous recording.
 2. Choose an example field or select **Off**. For nonempty examples, the add-on preserves the text and HTML, replacing sound tags with one MP3 appended to the field. List items and separate text blocks are read with pauses. Templates must display the corresponding fields to play the audio.
-3. Choose one or more US voices. Phonon assigns one voice per note from the checked voices. With the same pool, the note keeps its voice across runs, card directions and examples.
-4. Click **Generate audio**. Close the progress window to cancel. Completed notes are saved, and a single **Undo** restores the original fields. Old media files remain available for other cards and for Undo.
+3. Click **Generate audio**. Close the progress window to cancel. Completed notes are saved, and a single **Undo** restores the original fields. Old media files remain available for other cards and for Undo.
 
 Fields are limited to those shared by the selected note types. Empty terms are reported as failures. A failed recording leaves both fields on that note unchanged. An empty example field still allows term audio.
 
-## Process cards with GPT…
+## Text and Image
 
-This action requires an [OpenAI API key](https://platform.openai.com/api-keys). Enter it under **Advanced**. OpenAI bills for API usage.
+These modes require an [OpenAI API key](https://platform.openai.com/api-keys). Enter it under **Advanced**. OpenAI bills for API usage.
 
 For **Text**, check one or more input fields. The add-on sends each field's
 text with its name. You can also choose an input field as the output to rewrite

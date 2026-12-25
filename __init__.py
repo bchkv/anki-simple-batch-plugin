@@ -7,7 +7,7 @@ from collections.abc import Callable
 from typing import Any
 
 from anki.notes import Note
-from anki.utils import strip_html
+from anki.utils import ids2str, strip_html
 from aqt import (
     QAction,
     QButtonGroup,
@@ -24,7 +24,6 @@ from aqt import (
     QListWidgetItem,
     QMenu,
     QPushButton,
-    QRadioButton,
     QTextEdit,
     QToolButton,
     QVBoxLayout,
@@ -34,19 +33,16 @@ from aqt import (
     mw,
 )
 from aqt.operations import QueryOp
-from aqt.qt import QFont, Qt
+from aqt.qt import QPalette, Qt, pyqtSignal
 from aqt.utils import showInfo, showWarning, tooltip
 
-from .phonon_ui import run_phonon
+from .phonon_ui import PhononPanel, run_phonon
 
-OUTPUT_MODES = ("text", "image")
+GPT_MODES = ("text", "image")
 TEXT_BATCH_SIZE = 20
 
 MODE_PROGRESS_LABEL = {"text": "text", "image": "images"}
 
-HELP_TEXT_READY = (
-    "Reads the selected inputs and fills the output field using your instructions."
-)
 HELP_TEXT_NEEDS_KEY = "Enter your OpenAI API key in Advanced to continue."
 API_KEY_HIGHLIGHT_STYLE = "QLineEdit { border: 2px solid #c9a227; }"
 
@@ -58,6 +54,7 @@ def run_on_main(work: Callable[[], Any]) -> None:
 
 def progress_cancelled() -> bool:
     return bool(mw and mw.progress.want_cancel())
+
 
 DEFAULT_SYSTEM_PROMPT = (
     "You fill one Anki flashcard field. Your entire reply is copied into that field.\n\n"
@@ -98,13 +95,18 @@ def config() -> dict:
         stored = mw.addonManager.getConfig(__name__) or {}
         cfg.update(stored)
         if not stored.get("instructions") and stored.get("prompt_template"):
-            cfg["instructions"] = instructions_from_legacy_prompt(stored["prompt_template"])
+            cfg["instructions"] = instructions_from_legacy_prompt(
+                stored["prompt_template"]
+            )
         if stored.get("model") == "gpt-4o-mini":
             cfg["model"] = "gpt-5.4-mini"
         cfg["system_prompt"] = system_prompt_from_config(cfg)
         cfg.setdefault("model", "gpt-5.4-mini")
         cfg.pop("tts_voice", None)
-        if cfg["output_mode"] not in OUTPUT_MODES:
+        if isinstance(cfg.get("phonon"), dict):
+            cfg["phonon"] = dict(cfg["phonon"])
+            cfg["phonon"].pop("voices", None)
+        if cfg["output_mode"] not in GPT_MODES:
             # Never reuse the old audio destination for generated text.
             cfg["output_mode"] = "text"
             cfg["output_field"] = ""
@@ -257,7 +259,9 @@ def read_text_inputs(note: Note, cfg: dict) -> dict[str, str]:
     return inputs
 
 
-def text_output(note: Note, inputs: dict[str, str], output_field: str, result: str) -> str:
+def text_output(
+    note: Note, inputs: dict[str, str], output_field: str, result: str
+) -> str:
     content = result.strip()
     if output_field not in inputs:
         content = clean_model_output(content)
@@ -307,7 +311,9 @@ def generate_text_batch(notes: list[Note], cfg: dict) -> list[tuple[Note, str]]:
         result = results.get(str(row_id))
         if isinstance(result, str):
             try:
-                generated.append((note, text_output(note, inputs, output_field, result)))
+                generated.append(
+                    (note, text_output(note, inputs, output_field, result))
+                )
             except ValueError:
                 continue
     return generated
@@ -345,7 +351,7 @@ def generate_image(input_text: str, cfg: dict, note: Note) -> str:
 
 def gpt_output_mode(cfg: dict) -> str:
     mode = cfg.get("output_mode", "text")
-    if mode not in OUTPUT_MODES or not cfg.get("output_field"):
+    if mode not in GPT_MODES or not cfg.get("output_field"):
         raise ValueError("Select a text or image output and its destination field.")
     return mode
 
@@ -363,327 +369,324 @@ def generate_output(note: Note, cfg: dict) -> str:
     return generate_image(input_text, cfg, note)
 
 
-def common_fields(col, card_ids: list) -> list[str]:
-    common = None
-    for card_id in card_ids:
-        fields = col.get_note(col.get_card(card_id).nid).keys()
-        common = fields if common is None else [name for name in common if name in fields]
-        if not common:
-            break
-    return common or []
+def shared_fields(col, note_ids):
+    # Fetch each note type once, even for thousands of selected notes.
+    mids = col.db.list(
+        f"select distinct mid from notes where id in {ids2str(note_ids)}"
+    )
+    fields = None
+    for mid in mids:
+        names = col.models.field_names(col.models.get(mid))
+        fields = names if fields is None else [f for f in fields if f in names]
+    return fields or []
 
 
-def pick_run_options(col, card_ids: list, parent) -> bool:
-    names = common_fields(col, card_ids)
-    if not names:
-        showWarning("The selected note types have no fields in common.")
-        return False
+class GptPanel(QWidget):
+    changed = pyqtSignal()
 
-    cfg = config()
-    dialog = QDialog(parent)
-    dialog.setWindowTitle("Cards GPT (Simple)")
-    dialog.setMinimumWidth(500)
+    def __init__(self, names, cfg):
+        super().__init__()
+        self._mode = cfg["output_mode"]
+        self.input_list = QListWidget()
+        self.input_list.setMaximumHeight(140)
+        checked = set(names).intersection(cfg["input_fields"])
+        if not checked:
+            checked = {"Term" if "Term" in names else names[0]}
+        for name in names:
+            item = QListWidgetItem(name, self.input_list)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(
+                Qt.CheckState.Checked if name in checked else Qt.CheckState.Unchecked
+            )
 
-    input_label = QLabel("Input fields", dialog)
-    input_controls = QWidget(dialog)
-    input_layout = QVBoxLayout(input_controls)
-    input_layout.setContentsMargins(0, 0, 0, 0)
-    input_list = QListWidget(input_controls)
-    input_list.setMaximumHeight(140)
-    checked_names = set(names).intersection(cfg["input_fields"])
-    if not checked_names:
-        checked_names = {"Term" if "Term" in names else names[0]}
-    for name in names:
-        item = QListWidgetItem(name, input_list)
-        item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-        state = (
-            Qt.CheckState.Checked if name in checked_names else Qt.CheckState.Unchecked
+        self.input_combo = QComboBox()
+        self.input_combo.addItems(names)
+        self.input_combo.setCurrentText(cfg["input_field"])
+        self.output_combo = QComboBox()
+        self.output_combo.setPlaceholderText("Choose a field")
+        self.output_combo.addItems(names)
+        self.instructions_edit = QTextEdit()
+        self.instructions_edit.setAcceptRichText(False)
+        self.instructions_edit.setMinimumHeight(72)
+        self.instructions_edit.setMaximumHeight(110)
+
+        # Keep drafts separate when switching modes within this dialog.
+        self.drafts = {
+            "text": ("", default_instructions("", "text")),
+            "image": ("", default_instructions("", "image")),
+        }
+        self.drafts[self._mode] = (
+            cfg["output_field"],
+            cfg.get("instructions")
+            or default_instructions(cfg["output_field"], self._mode),
         )
-        item.setCheckState(state)
 
-    input_combo = QComboBox(input_controls)
-    input_layout.addWidget(input_list)
-    input_layout.addWidget(input_combo)
+        self.api_key_edit = QLineEdit(cfg.get("api_key", ""))
+        self.api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.api_key_edit.setPlaceholderText("sk-…")
+        self.model_edit = QLineEdit(cfg["model"])
+        self.image_model_edit = QLineEdit(cfg["image_model"])
+        self.batch_checkbox = QCheckBox(
+            f"Batch text requests (up to {TEXT_BATCH_SIZE} notes)"
+        )
+        self.batch_checkbox.setChecked(cfg["batch_text_requests"])
+        self.system_edit = QTextEdit()
+        self.system_edit.setPlainText(system_prompt_from_config(cfg))
+        self.system_edit.setMinimumHeight(80)
+        self.system_edit.setMaximumHeight(120)
+        self.restore = QPushButton("Restore default prompt")
+        self.restore.setAutoDefault(False)
+        self.restore.clicked.connect(
+            lambda: self.system_edit.setPlainText(DEFAULT_SYSTEM_PROMPT)
+        )
 
-    def selected_text_inputs() -> list[str]:
-        return [
-            input_list.item(index).text()
-            for index in range(input_list.count())
-            if input_list.item(index).checkState() == Qt.CheckState.Checked
-        ]
+        self.advanced_toggle = QToolButton()
+        self.advanced_toggle.setText("Advanced")
+        self.advanced_toggle.setCheckable(True)
+        self.advanced_toggle.setAutoRaise(True)
+        self.advanced_toggle.setToolButtonStyle(
+            Qt.ToolButtonStyle.ToolButtonTextBesideIcon
+        )
+        self.advanced = QWidget()
+        self.options = QFormLayout(self.advanced)
+        self.options.setContentsMargins(0, 0, 0, 0)
+        self.options.addRow("OpenAI API key", self.api_key_edit)
+        self.options.addRow("Chat model", self.model_edit)
+        self.options.addRow("Image model", self.image_model_edit)
+        self.options.addRow(self.batch_checkbox)
+        self.options.addRow("System prompt", self.system_edit)
+        self.options.addRow(self.restore)
 
-    output_combo = QComboBox(dialog)
-    input_combo.addItems(names)
-    output_combo.setPlaceholderText("Select output field")
-    output_combo.addItems(names)
-    if cfg["input_field"] in names:
-        input_combo.setCurrentText(cfg["input_field"])
-    if cfg["output_field"] in names:
-        output_combo.setCurrentText(cfg["output_field"])
-    else:
-        output_combo.setCurrentIndex(-1)
+        self.form = QFormLayout(self)
+        self.form.setContentsMargins(0, 0, 0, 0)
+        self.form.setVerticalSpacing(10)
+        self.form.setFieldGrowthPolicy(
+            QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow
+        )
+        self.form.addRow("Input fields", self.input_list)
+        self.form.addRow("Input field", self.input_combo)
+        self.form.addRow("Output field", self.output_combo)
+        self.form.addRow("Instructions", self.instructions_edit)
+        self.form.addRow(self.advanced_toggle)
+        self.form.addRow(self.advanced)
 
-    mode_row = QWidget(dialog)
-    mode_layout = QHBoxLayout(mode_row)
-    mode_layout.setContentsMargins(0, 0, 0, 0)
-    mode_group = QButtonGroup(dialog)
-    mode_radios: dict[str, QRadioButton] = {}
-    for i, mode in enumerate(OUTPUT_MODES):
-        radio = QRadioButton(mode.title(), mode_row)
-        mode_group.addButton(radio, i)
-        mode_radios[mode] = radio
-        mode_layout.addWidget(radio)
-    saved_mode = cfg["output_mode"]
-    mode_radios[saved_mode].setChecked(True)
+        self._show_draft()
+        self.advanced_toggle.toggled.connect(self.toggle_advanced)
+        self.toggle_advanced(False)
+        self.api_key_edit.textChanged.connect(self.update_key)
+        self.update_key()
+        self.input_list.itemChanged.connect(self.changed.emit)
+        self.input_combo.currentIndexChanged.connect(self.changed.emit)
+        self.output_combo.currentIndexChanged.connect(self.changed.emit)
+        self.instructions_edit.textChanged.connect(self.changed.emit)
+        self.system_edit.textChanged.connect(self.changed.emit)
 
-    instructions_edit = QTextEdit(dialog)
-    instructions_edit.setMinimumHeight(72)
-
-    def selected_mode() -> str:
-        for mode, radio in mode_radios.items():
-            if radio.isChecked():
-                return mode
-        return "text"
-
-    def refresh_mode_ui() -> None:
-        refresh_input_ui()
-        mode = selected_mode()
-        is_text = mode == "text"
-        batch_checkbox.setVisible(is_text)
-        if not api_key_edit.text().strip():
-            return
-        if mode == "image":
-            if not instructions_edit.toPlainText().strip():
-                instructions_edit.setPlainText(
-                    default_instructions(output_combo.currentText(), "image")
-                )
-            instructions_edit.setPlaceholderText(
-                "Describe the image to generate from the input."
-            )
-        else:
-            instructions_edit.setPlaceholderText(
-                "e.g. Write one example sentence. Translate to French."
-            )
-        system_edit.setEnabled(is_text)
-        system_label.setVisible(is_text)
-        system_edit.setVisible(is_text)
-        restore_advanced_btn.setVisible(is_text)
-
-    instructions_edit.setPlainText(
-        cfg.get("instructions")
-        or default_instructions(cfg["output_field"], saved_mode)
-    )
-
-    advanced_header = QWidget(dialog)
-    header_layout = QHBoxLayout(advanced_header)
-    header_layout.setContentsMargins(0, 0, 0, 0)
-
-    advanced_toggle = QToolButton(advanced_header)
-    advanced_toggle.setText("Advanced")
-    advanced_toggle.setCheckable(True)
-    advanced_toggle.setChecked(False)
-    advanced_toggle.setAutoRaise(True)
-    advanced_toggle.setArrowType(Qt.ArrowType.RightArrow)
-    advanced_toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-
-    advanced_panel = QWidget(dialog)
-    advanced_panel.setVisible(False)
-    advanced_panel.setContentsMargins(16, 0, 0, 0)
-
-    api_key_edit = QLineEdit(advanced_panel)
-    api_key_edit.setText(cfg.get("api_key", ""))
-    api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
-    api_key_edit.setPlaceholderText("sk-…")
-
-    model_edit = QLineEdit(advanced_panel)
-    model_edit.setText(cfg.get("model", DEFAULTS["model"]))
-    model_edit.setPlaceholderText("e.g. gpt-5.4-mini")
-
-    batch_checkbox = QCheckBox(
-        f"Batch text requests (up to {TEXT_BATCH_SIZE} notes)", advanced_panel
-    )
-    batch_checkbox.setChecked(cfg["batch_text_requests"])
-
-    image_model_edit = QLineEdit(advanced_panel)
-    image_model_edit.setText(cfg.get("image_model", DEFAULTS["image_model"]))
-    image_model_edit.setPlaceholderText("e.g. gpt-image-2")
-
-    system_label = QLabel("System prompt", advanced_panel)
-    system_edit = QTextEdit(advanced_panel)
-    system_edit.setPlainText(system_prompt_from_config(cfg))
-    system_edit.setMinimumHeight(120)
-
-    restore_advanced_btn = QPushButton("Restore default prompt", advanced_panel)
-
-    def restore_advanced_defaults() -> None:
-        system_edit.setPlainText(DEFAULT_SYSTEM_PROMPT)
-
-    restore_advanced_btn.clicked.connect(restore_advanced_defaults)
-
-    def on_advanced_toggled(expanded: bool) -> None:
-        advanced_panel.setVisible(expanded)
-        advanced_toggle.setArrowType(
+    def toggle_advanced(self, expanded):
+        self.advanced.setVisible(expanded)
+        self.advanced_toggle.setArrowType(
             Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow
         )
+        self.changed.emit()
 
-    advanced_toggle.toggled.connect(on_advanced_toggled)
-    header_layout.addWidget(advanced_toggle)
-    header_layout.addStretch()
-
-    advanced_layout = QFormLayout(advanced_panel)
-    advanced_layout.addRow("API key", api_key_edit)
-    advanced_layout.addRow("Chat model", model_edit)
-    advanced_layout.addRow(batch_checkbox)
-    advanced_layout.addRow("Image model", image_model_edit)
-    advanced_layout.addRow(system_label, system_edit)
-    advanced_layout.addRow(restore_advanced_btn)
-
-    help_frame = QFrame(dialog)
-    help_frame.setFrameShape(QFrame.Shape.StyledPanel)
-    help_layout = QHBoxLayout(help_frame)
-    help_layout.setContentsMargins(8, 6, 8, 6)
-    help_label = QLabel(HELP_TEXT_READY, help_frame)
-    help_label.setTextFormat(Qt.TextFormat.PlainText)
-    help_label.setWordWrap(True)
-    help_font = QFont(help_label.font())
-    help_font.setPointSize(max(help_font.pointSize() - 2, 8))
-    help_label.setFont(help_font)
-    help_frame.setStyleSheet(
-        "QFrame { background-color: palette(alternate-base); "
-        "border: 1px solid palette(mid); border-radius: 4px; }"
-        "QLabel { background: transparent; border: none; color: palette(text); }"
-    )
-    help_layout.addWidget(help_label)
-
-    layout = QFormLayout(dialog)
-    layout.setVerticalSpacing(9)
-    layout.addRow(help_frame)
-    layout.addRow(input_label, input_controls)
-    layout.addRow("Output field", output_combo)
-    layout.addRow("Output", mode_row)
-    layout.addRow("Instructions", instructions_edit)
-    layout.addRow(advanced_header)
-    layout.addRow(advanced_panel)
-    buttons = QDialogButtonBox(
-        QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
-    )
-    buttons.accepted.connect(dialog.accept)
-    buttons.rejected.connect(dialog.reject)
-    layout.addRow(buttons)
-    ok_button = buttons.button(QDialogButtonBox.StandardButton.Ok)
-
-    def refresh_input_ui() -> None:
-        is_text = selected_mode() == "text"
-        input_list.setVisible(is_text)
-        input_combo.setVisible(not is_text)
-        input_label.setText("Input fields" if is_text else "Input field")
-        output_field = output_combo.currentText()
-        text_inputs = selected_text_inputs()
-        ready = bool(api_key_edit.text().strip())
-        has_input = bool(text_inputs if is_text else input_combo.currentText())
-        ok_button.setEnabled(ready and has_input and bool(output_field))
+    def update_key(self):
+        ready = bool(self.api_key_edit.text().strip())
+        self.api_key_edit.setStyleSheet("" if ready else API_KEY_HIGHLIGHT_STYLE)
         if not ready:
-            help_label.setText(HELP_TEXT_NEEDS_KEY)
-        elif is_text and output_field in text_inputs:
-            help_label.setText(f"The result replaces the current {output_field} value.")
-        else:
-            help_label.setText(HELP_TEXT_READY)
+            self.advanced_toggle.setChecked(True)
+        self.changed.emit()
 
-    def update_key_ui() -> None:
-        ready = bool(api_key_edit.text().strip())
-        input_controls.setEnabled(ready)
-        output_combo.setEnabled(ready)
-        for radio in mode_radios.values():
-            radio.setEnabled(ready)
-        model_edit.setEnabled(ready)
-        batch_checkbox.setEnabled(ready)
-        image_model_edit.setEnabled(ready)
-        instructions_edit.setEnabled(ready)
-        restore_advanced_btn.setEnabled(ready)
-        system_label.setEnabled(ready)
-        advanced_toggle.setEnabled(ready)
-        refresh_mode_ui()
-        if ready:
-            api_key_edit.setStyleSheet("")
-        else:
-            api_key_edit.setStyleSheet(API_KEY_HIGHLIGHT_STYLE)
-            system_edit.setEnabled(False)
-            advanced_toggle.setChecked(True)
-            on_advanced_toggled(True)
-            api_key_edit.setFocus()
+    def set_mode(self, mode):
+        if mode != self._mode:
+            self.drafts[self._mode] = (
+                self.output_combo.currentText(),
+                self.instructions_edit.toPlainText(),
+            )
+            self._mode = mode
+            self._show_draft()
 
-    for radio in mode_radios.values():
-        radio.toggled.connect(refresh_mode_ui)
-    input_list.itemChanged.connect(refresh_input_ui)
-    input_combo.currentIndexChanged.connect(refresh_input_ui)
-    output_combo.currentIndexChanged.connect(refresh_input_ui)
-    api_key_edit.textChanged.connect(update_key_ui)
-    update_key_ui()
+    def _show_draft(self):
+        text = self._mode == "text"
+        self.form.setRowVisible(self.input_list, text)
+        self.form.setRowVisible(self.input_combo, not text)
+        self.options.setRowVisible(self.image_model_edit, not text)
+        for widget in (
+            self.model_edit,
+            self.batch_checkbox,
+            self.system_edit,
+            self.restore,
+        ):
+            self.options.setRowVisible(widget, text)
+        output, instructions = self.drafts[self._mode]
+        self.output_combo.setCurrentIndex(self.output_combo.findText(output))
+        self.instructions_edit.setPlainText(instructions)
 
-    if not dialog.exec():
-        return False
+    def selected_inputs(self):
+        return [
+            item.text()
+            for item in (
+                self.input_list.item(i) for i in range(self.input_list.count())
+            )
+            if item.checkState() == Qt.CheckState.Checked
+        ]
 
-    mode = selected_mode()
-    output_field = output_combo.currentText()
-    if mode == "text":
-        input_options = {"input_fields": selected_text_inputs()}
-    elif input_combo.currentText() == output_field:
-        showWarning("Input and output must be different.")
-        return False
-    else:
-        input_options = {"input_field": input_combo.currentText()}
+    def notice(self):
+        if not self.api_key_edit.text().strip():
+            raise ValueError(HELP_TEXT_NEEDS_KEY)
+        output = self.output_combo.currentText()
+        if self._mode == "text" and not self.selected_inputs():
+            raise ValueError("Choose at least one input field.")
+        if not output:
+            raise ValueError("Choose an output field.")
+        if self._mode == "image" and self.input_combo.currentText() == output:
+            raise ValueError("Choose different input and output fields for images.")
+        if not self.instructions_edit.toPlainText().strip():
+            raise ValueError("Enter instructions for generation.")
+        if self._mode == "text" and not self.system_edit.toPlainText().strip():
+            raise ValueError("Enter a system prompt in Advanced.")
+        return f"Replaces the contents of “{output}” on every selected note."
 
-    instructions = instructions_edit.toPlainText().strip()
-    if not instructions:
-        showWarning("Instructions cannot be empty.")
-        return False
-
-    api_key = api_key_edit.text().strip()
-    if not api_key:
-        showWarning("Set your API key under Advanced.")
-        return False
-
-    system_prompt = system_edit.toPlainText().strip()
-    if mode == "text" and not system_prompt:
-        showWarning("System prompt cannot be empty.")
-        return False
-
-    model = model_edit.text().strip() or DEFAULTS["model"]
-    image_model = image_model_edit.text().strip() or DEFAULTS["image_model"]
-
-    save_config(
-        {
-            **input_options,
-            "output_field": output_field,
-            "output_mode": mode,
-            "batch_text_requests": batch_checkbox.isChecked(),
-            "instructions": instructions,
-            "api_key": api_key,
-            "model": model,
-            "image_model": image_model,
-            "system_prompt": system_prompt,
+    def settings(self):
+        updates = {
+            "last_mode": self._mode,
+            "output_mode": self._mode,
+            "output_field": self.output_combo.currentText(),
+            "instructions": self.instructions_edit.toPlainText().strip(),
+            "api_key": self.api_key_edit.text().strip(),
         }
-    )
-    return True
+        if self._mode == "text":
+            updates.update(
+                input_fields=self.selected_inputs(),
+                batch_text_requests=self.batch_checkbox.isChecked(),
+                model=self.model_edit.text().strip() or DEFAULTS["model"],
+                system_prompt=self.system_edit.toPlainText().strip(),
+            )
+        else:
+            updates.update(
+                input_field=self.input_combo.currentText(),
+                image_model=self.image_model_edit.text().strip()
+                or DEFAULTS["image_model"],
+            )
+        return updates
 
 
-def unique_notes_for_cards(col, card_ids: list) -> list[Note]:
-    seen: set[int] = set()
-    notes: list[Note] = []
-    for card_id in card_ids:
-        note = col.get_note(col.get_card(card_id).nid)
-        if note.id in seen:
-            continue
-        seen.add(note.id)
-        notes.append(note)
-    return notes
+class ProcessCardsDialog(QDialog):
+    def __init__(self, parent, names, count, cfg):
+        super().__init__(parent)
+        self.setWindowTitle("Process cards")
+        self.setMinimumWidth(504)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(22, 20, 22, 18)
+        layout.setSpacing(14)
+
+        header = QHBoxLayout()
+        title = QLabel("Process cards")
+        font = title.font()
+        font.setPointSizeF(max(16, font.pointSizeF() + 5))
+        font.setBold(True)
+        title.setFont(font)
+        header.addWidget(title)
+        header.addStretch()
+        selection = QLabel(
+            "1 note selected" if count == 1 else f"{count:,} notes selected"
+        )
+        selection.setForegroundRole(QPalette.ColorRole.PlaceholderText)
+        header.addWidget(selection)
+        layout.addLayout(header)
+
+        selector = QHBoxLayout()
+        selector.setSpacing(6)
+        self.group = QButtonGroup(self)
+        self.modes = {}
+        for mode in (*GPT_MODES, "audio"):
+            button = QPushButton(mode.title())
+            button.setAutoDefault(False)
+            button.setCheckable(True)
+            button.setMinimumHeight(28)
+            button.setStyleSheet(
+                "QPushButton:checked { color: white; background: #2563cb; "
+                "border: 1px solid #205aba; border-radius: 6px; font-weight: bold; }"
+            )
+            self.group.addButton(button)
+            self.modes[mode] = button
+            selector.addWidget(button, 1)
+        layout.addLayout(selector)
+        self.provider = QLabel()
+        self.provider.setForegroundRole(QPalette.ColorRole.PlaceholderText)
+        layout.addWidget(self.provider)
+
+        self.gpt = GptPanel(names, cfg)
+        self.audio = PhononPanel(names, cfg.get("phonon") or {})
+        layout.addWidget(self.gpt)
+        layout.addWidget(self.audio)
+        layout.addStretch()
+
+        line = QFrame()
+        line.setFixedHeight(1)
+        line.setStyleSheet("background: rgba(130, 130, 130, 0.30);")
+        layout.addWidget(line)
+        self.notice = QLabel()
+        self.notice.setWordWrap(True)
+        self.notice.setTextFormat(Qt.TextFormat.PlainText)
+        self.notice.setMinimumHeight(2 * self.notice.fontMetrics().lineSpacing())
+        layout.addWidget(self.notice)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        self.generate = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        self.generate.setDefault(True)
+        self.generate.setStyleSheet(
+            "QPushButton:enabled { color: white; background: #2563cb; "
+            "border: 1px solid #205aba; border-radius: 6px; padding: 5px 14px; }"
+            "QPushButton:enabled:hover { background: #205aba; }"
+            "QPushButton:enabled:pressed { background: #184a9c; }"
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+        default = cfg["output_mode"] if cfg["api_key"].strip() else "audio"
+        self.modes.get(cfg.get("last_mode"), self.modes[default]).setChecked(True)
+        self.group.buttonClicked.connect(self.switch_mode)
+        self.gpt.advanced_toggle.toggled.connect(self.adjustSize)
+        self.audio.changed.connect(self.refresh)
+        self.gpt.changed.connect(self.refresh)
+        self.switch_mode()
+
+    def mode(self):
+        return next(key for key, button in self.modes.items() if button.isChecked())
+
+    def switch_mode(self):
+        mode = self.mode()
+        audio = mode == "audio"
+        self.modes[mode].setFocus()
+        self.audio.setVisible(audio)
+        self.gpt.setVisible(not audio)
+        if not audio:
+            self.gpt.set_mode(mode)
+        self.provider.setText(
+            "Phonon 31M  ·  Runs locally" if audio else "OpenAI  ·  Uses your API key"
+        )
+        self.generate.setText(f"Generate {mode}")
+        self.refresh()
+        self.adjustSize()
+
+    def refresh(self):
+        panel = self.audio if self.mode() == "audio" else self.gpt
+        try:
+            self.notice.setText(panel.notice())
+        except ValueError as exc:
+            self.notice.setText(str(exc))
+            self.generate.setEnabled(False)
+        else:
+            self.generate.setEnabled(True)
 
 
-def process_cards(col, card_ids: list, cfg: dict | None = None) -> tuple[int, int, bool]:
+def process_cards(
+    col, note_ids: list, cfg: dict | None = None
+) -> tuple[int, int, bool]:
     if cfg is None:
         cfg = config()
-    notes = unique_notes_for_cards(col, card_ids)
-    total = len(notes)
+    total = len(note_ids)
     if total == 0:
         return 0, 0, False
 
@@ -712,7 +715,9 @@ def process_cards(col, card_ids: list, cfg: dict | None = None) -> tuple[int, in
             if progress_cancelled():
                 return ok, err, True
 
-            batch = notes[offset : offset + batch_size]
+            batch = [
+                col.get_note(nid) for nid in note_ids[offset : offset + batch_size]
+            ]
             try:
                 if len(batch) == 1:
                     note = batch[0]
@@ -753,23 +758,34 @@ def process_cards(col, card_ids: list, cfg: dict | None = None) -> tuple[int, in
 
 
 def on_browser_menu(browser_window: browser.Browser, menu: QMenu) -> None:
-    action = QAction("Process cards with GPT…", menu)
+    action = QAction("Process cards…", menu)
     menu.addAction(action)
 
     def run() -> None:
-        if not mw or not mw.col:
+        note_ids = list(dict.fromkeys(browser_window.selected_notes()))
+        if not note_ids:
+            tooltip("No notes selected")
             return
-        card_ids = browser_window.selected_cards()
-        if not card_ids:
-            tooltip("No cards selected")
+        names = shared_fields(browser_window.col, note_ids)
+        if not names:
+            showWarning(
+                "The selected note types have no fields in common.",
+                parent=browser_window,
+            )
             return
-        if not pick_run_options(mw.col, card_ids, browser_window):
+        dialog = ProcessCardsDialog(browser_window, names, len(note_ids), config())
+        dialog.finished.connect(dialog.deleteLater)
+        if not dialog.exec():
+            return
+        if dialog.mode() == "audio":
+            run_phonon(browser_window, note_ids, dialog.audio.settings(), save_config)
             return
 
-        run_config = config()
+        run_config = dialog.gpt.settings()
+        save_config(run_config)
 
         def op(col):
-            return process_cards(col, card_ids, run_config)
+            return process_cards(col, note_ids, run_config)
 
         def on_success(result: tuple[int, int, bool]) -> None:
             updated, errors, was_cancelled = result
@@ -782,14 +798,6 @@ def on_browser_menu(browser_window: browser.Browser, menu: QMenu) -> None:
         QueryOp(parent=mw, op=op, success=on_success).run_in_background()
 
     action.triggered.connect(run)
-
-    audio_action = QAction("Generate audio with Phonon…", menu)
-    menu.addAction(audio_action)
-
-    def run_audio() -> None:
-        run_phonon(browser_window, config().get("phonon", {}), save_config)
-
-    audio_action.triggered.connect(run_audio)
 
 
 gui_hooks.browser_will_show_context_menu.append(on_browser_menu)
