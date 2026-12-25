@@ -23,8 +23,25 @@ Enter your [OpenAI API key](https://platform.openai.com/api-keys) under **Advanc
 
 <img src="media/text-example.png" width="48%" alt="Writing an example sentence from a term and definition" /> <img src="media/image-example.png" width="48%" alt="Illustrating a term" />
 
-## Installation
+## Install and update
 
-Run `./scripts/package.sh` from the repository root. In Anki Desktop (Qt6), go to **Tools → Add-ons → Install from file…**, select the `.ankiaddon` file in `dist/`, and restart Anki.
+In Anki Desktop, open **Tools → Add-ons**.
 
-See [configuration options](config.md). Run tests with `python3 -m unittest discover -s tests -v`.
+- **First install** — choose **Get Add-ons…** and enter [`71201062`](https://ankiweb.net/shared/info/71201062).
+- **Updates** — choose **Check for Updates** and accept the update for **Cards GPT (Simple)**.
+
+Restart Anki after either step. Installing from a local file creates a separate copy that AnkiWeb won’t update.
+
+[Configuration options](config.md)
+
+<details>
+<summary>Maintainers · Publish an update</summary>
+
+Pushing to GitHub alone won’t trigger an Anki update.
+
+1. Bump `human_version` in [manifest.json](manifest.json). Run `python3 -m unittest discover -s tests -v`, then `./scripts/package.sh` from the repository root.
+2. Sign in to AnkiWeb and open the [update form for 71201062](https://ankiweb.net/shared/upload?id=71201062). Select **Branch 2** (Anki 25.09.4+). Leave **Branch 1** for older versions.
+3. Upload `dist/cards-gpt-simple-<version>.ankiaddon`, update the description as needed, and click **Save**.
+4. Verify the release on the [existing listing](https://ankiweb.net/shared/info/71201062), then test **Check for Updates** in Anki.
+
+</details>
