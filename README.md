@@ -65,6 +65,13 @@ This writes `dist/cards-gpt-simple-<version>.ankiaddon` (flat zip, no top-level 
 3. Instructions (what to generate)  
 4. **Advanced** — API key, chat/image models, TTS voice, system prompt  
 
+For **Text**, check one or more input fields. The add-on sends each field's
+text with its name. You can also choose an input field as the output to rewrite
+it in place, for example by reading Term and Definition and writing to Term.
+When the selection spans note types, the dialog shows their shared fields.
+
+**Image** and **Audio** use one input field.
+
 ## Output types
 
 | Mode | Result |

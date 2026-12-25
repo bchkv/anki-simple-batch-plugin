@@ -1,6 +1,7 @@
 {
   "api_key": "",
   "input_field": "Front",
+  "input_fields": [],
   "output_field": "Back",
   "output_mode": "text",
   "instructions": "Write appropriate content for the output field.",

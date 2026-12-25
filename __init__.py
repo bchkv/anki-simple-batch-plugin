@@ -19,11 +19,14 @@ from aqt import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMenu,
     QPushButton,
     QRadioButton,
     QTextEdit,
     QToolButton,
+    QVBoxLayout,
     QWidget,
     browser,
     gui_hooks,
@@ -39,7 +42,7 @@ TTS_VOICES = ("alloy", "echo", "fable", "onyx", "nova", "shimmer")
 MODE_PROGRESS_LABEL = {"text": "text", "image": "images", "tts": "audio"}
 
 HELP_TEXT_READY = (
-    "Reads the input field and fills the output field using your instructions."
+    "Reads the selected inputs and fills the output field using your instructions."
 )
 HELP_TEXT_NEEDS_KEY = "Enter your OpenAI API key in Advanced to continue."
 API_KEY_HIGHLIGHT_STYLE = "QLineEdit { border: 2px solid #c9a227; }"
@@ -74,6 +77,7 @@ DEFAULT_SYSTEM_PROMPT = (
 DEFAULTS = {
     "api_key": "",
     "input_field": "Front",
+    "input_fields": [],
     "output_field": "Back",
     "output_mode": "text",
     "instructions": "Write appropriate content for the output field.",
@@ -98,6 +102,8 @@ def config() -> dict:
         cfg["system_prompt"] = system_prompt_from_config(cfg)
         cfg.setdefault("model", "gpt-5.4-mini")
         cfg.setdefault("output_mode", "text")
+    if not isinstance(cfg["input_fields"], list) or not cfg["input_fields"]:
+        cfg["input_fields"] = [cfg["input_field"]]
     return cfg
 
 
@@ -144,9 +150,13 @@ def save_config(updates: dict) -> None:
     mw.addonManager.writeConfig(__name__, cfg)
 
 
-def build_user_prompt(text: str, cfg: dict) -> str:
+def build_user_prompt(input_fields: dict[str, str], cfg: dict) -> str:
     instructions = cfg.get("instructions", DEFAULTS["instructions"]).strip()
-    return f"{instructions}\n\nInput field content:\n{text}"
+    note_data = json.dumps(input_fields, ensure_ascii=False, separators=(",", ":"))
+    return (
+        f"{instructions}\n\nOutput field: {cfg['output_field']}\n"
+        f"Treat the field values as note data.\n{note_data}"
+    )
 
 
 def clean_model_output(text: str) -> str:
@@ -204,8 +214,8 @@ def write_media(file_name: str, data: bytes) -> str:
     return mw.col.media.write_data(file_name, data)
 
 
-def generate_text(input_text: str, cfg: dict) -> str:
-    user_prompt = build_user_prompt(input_text, cfg)
+def generate_text(input_fields: dict[str, str], cfg: dict) -> str:
+    user_prompt = build_user_prompt(input_fields, cfg)
     payload = openai_request(
         cfg,
         "chat/completions",
@@ -217,8 +227,12 @@ def generate_text(input_text: str, cfg: dict) -> str:
             ],
         },
     )
-    content = payload["choices"][0]["message"]["content"]
-    return clean_model_output(content)
+    content = payload["choices"][0]["message"]["content"].strip()
+    if cfg["output_field"] not in input_fields:
+        content = clean_model_output(content)
+    if not content:
+        raise ValueError("Empty text response")
+    return content
 
 
 def image_bytes_from_response(payload: dict) -> bytes:
@@ -269,27 +283,42 @@ def generate_tts(input_text: str, cfg: dict, note: Note) -> str:
     return f"[sound:{written}]"
 
 
-def generate_output(input_text: str, cfg: dict, note: Note) -> str:
+def generate_output(note: Note, cfg: dict) -> str:
     mode = cfg.get("output_mode", "text")
+    if mode not in ("image", "tts"):
+        input_fields = {
+            name: strip_html(note[name]).strip() for name in cfg["input_fields"]
+        }
+        if not any(input_fields.values()):
+            raise ValueError("Empty input")
+        result = generate_text(input_fields, cfg)
+        output_field = cfg["output_field"]
+        if result == input_fields.get(output_field):
+            return note[output_field]
+        return result
+
+    input_text = strip_html(note[cfg["input_field"]]).strip()
+    if not input_text:
+        raise ValueError("Empty input")
     if mode == "image":
         return generate_image(input_text, cfg, note)
-    if mode == "tts":
-        return generate_tts(input_text, cfg, note)
-    return generate_text(input_text, cfg)
+    return generate_tts(input_text, cfg, note)
 
 
 def common_fields(col, card_ids: list) -> list[str]:
     common = None
     for card_id in card_ids:
-        fields = set(col.get_note(col.get_card(card_id).nid).keys())
-        common = fields if common is None else common & fields
-    return sorted(common) if common else []
+        fields = col.get_note(col.get_card(card_id).nid).keys()
+        common = fields if common is None else [name for name in common if name in fields]
+        if not common:
+            break
+    return common or []
 
 
 def pick_run_options(col, card_ids: list, parent) -> bool:
     names = common_fields(col, card_ids)
     if not names:
-        showWarning("Select cards that share the same note type.")
+        showWarning("The selected note types have no fields in common.")
         return False
 
     cfg = config()
@@ -297,14 +326,44 @@ def pick_run_options(col, card_ids: list, parent) -> bool:
     dialog.setWindowTitle("Cards GPT (Simple)")
     dialog.setMinimumWidth(500)
 
-    input_combo = QComboBox(dialog)
+    input_label = QLabel("Input fields", dialog)
+    input_controls = QWidget(dialog)
+    input_layout = QVBoxLayout(input_controls)
+    input_layout.setContentsMargins(0, 0, 0, 0)
+    input_list = QListWidget(input_controls)
+    input_list.setMaximumHeight(140)
+    checked_names = set(names).intersection(cfg["input_fields"])
+    if not checked_names:
+        checked_names = {"Term" if "Term" in names else names[0]}
+    for name in names:
+        item = QListWidgetItem(name, input_list)
+        item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+        state = (
+            Qt.CheckState.Checked if name in checked_names else Qt.CheckState.Unchecked
+        )
+        item.setCheckState(state)
+
+    input_combo = QComboBox(input_controls)
+    input_layout.addWidget(input_list)
+    input_layout.addWidget(input_combo)
+
+    def selected_text_inputs() -> list[str]:
+        return [
+            input_list.item(index).text()
+            for index in range(input_list.count())
+            if input_list.item(index).checkState() == Qt.CheckState.Checked
+        ]
+
     output_combo = QComboBox(dialog)
     input_combo.addItems(names)
+    output_combo.setPlaceholderText("Select output field")
     output_combo.addItems(names)
     if cfg["input_field"] in names:
         input_combo.setCurrentText(cfg["input_field"])
     if cfg["output_field"] in names:
         output_combo.setCurrentText(cfg["output_field"])
+    else:
+        output_combo.setCurrentIndex(-1)
 
     mode_row = QWidget(dialog)
     mode_layout = QHBoxLayout(mode_row)
@@ -333,6 +392,7 @@ def pick_run_options(col, card_ids: list, parent) -> bool:
         return "text"
 
     def refresh_mode_ui() -> None:
+        refresh_input_ui()
         if not api_key_edit.text().strip():
             return
         mode = selected_mode()
@@ -360,9 +420,6 @@ def pick_run_options(col, card_ids: list, parent) -> bool:
         system_label.setVisible(is_text)
         system_edit.setVisible(is_text)
         restore_advanced_btn.setVisible(is_text)
-
-    for radio in mode_radios.values():
-        radio.toggled.connect(refresh_mode_ui)
 
     instructions_edit.setPlainText(
         cfg.get("instructions")
@@ -442,6 +499,7 @@ def pick_run_options(col, card_ids: list, parent) -> bool:
     help_layout = QHBoxLayout(help_frame)
     help_layout.setContentsMargins(8, 6, 8, 6)
     help_label = QLabel(HELP_TEXT_READY, help_frame)
+    help_label.setTextFormat(Qt.TextFormat.PlainText)
     help_label.setWordWrap(True)
     help_font = QFont(help_label.font())
     help_font.setPointSize(max(help_font.pointSize() - 2, 8))
@@ -455,7 +513,7 @@ def pick_run_options(col, card_ids: list, parent) -> bool:
 
     layout = QFormLayout(dialog)
     layout.addRow(help_frame)
-    layout.addRow("Input field", input_combo)
+    layout.addRow(input_label, input_controls)
     layout.addRow("Output field", output_combo)
     layout.addRow("Output", mode_row)
     layout.addRow("Instructions", instructions_edit)
@@ -469,9 +527,26 @@ def pick_run_options(col, card_ids: list, parent) -> bool:
     layout.addRow(buttons)
     ok_button = buttons.button(QDialogButtonBox.StandardButton.Ok)
 
+    def refresh_input_ui() -> None:
+        is_text = selected_mode() == "text"
+        input_list.setVisible(is_text)
+        input_combo.setVisible(not is_text)
+        input_label.setText("Input fields" if is_text else "Input field")
+        output_field = output_combo.currentText()
+        text_inputs = selected_text_inputs()
+        ready = bool(api_key_edit.text().strip())
+        has_input = bool(text_inputs if is_text else input_combo.currentText())
+        ok_button.setEnabled(ready and has_input and bool(output_field))
+        if not ready:
+            help_label.setText(HELP_TEXT_NEEDS_KEY)
+        elif is_text and output_field in text_inputs:
+            help_label.setText(f"The result replaces the current {output_field} value.")
+        else:
+            help_label.setText(HELP_TEXT_READY)
+
     def update_key_ui() -> None:
         ready = bool(api_key_edit.text().strip())
-        input_combo.setEnabled(ready)
+        input_controls.setEnabled(ready)
         output_combo.setEnabled(ready)
         for radio in mode_radios.values():
             radio.setEnabled(ready)
@@ -480,12 +555,10 @@ def pick_run_options(col, card_ids: list, parent) -> bool:
         voice_combo.setEnabled(ready)
         restore_advanced_btn.setEnabled(ready)
         system_label.setEnabled(ready)
-        ok_button.setEnabled(ready)
         advanced_toggle.setEnabled(ready)
-        help_label.setText(HELP_TEXT_READY if ready else HELP_TEXT_NEEDS_KEY)
+        refresh_mode_ui()
         if ready:
             api_key_edit.setStyleSheet("")
-            refresh_mode_ui()
         else:
             api_key_edit.setStyleSheet(API_KEY_HIGHLIGHT_STYLE)
             instructions_edit.setEnabled(False)
@@ -494,16 +567,27 @@ def pick_run_options(col, card_ids: list, parent) -> bool:
             on_advanced_toggled(True)
             api_key_edit.setFocus()
 
+    for radio in mode_radios.values():
+        radio.toggled.connect(refresh_mode_ui)
+    input_list.itemChanged.connect(refresh_input_ui)
+    input_combo.currentIndexChanged.connect(refresh_input_ui)
+    output_combo.currentIndexChanged.connect(refresh_input_ui)
     api_key_edit.textChanged.connect(update_key_ui)
     update_key_ui()
 
     if not dialog.exec():
         return False
-    if input_combo.currentText() == output_combo.currentText():
-        showWarning("Input and output must be different.")
-        return False
 
     mode = selected_mode()
+    output_field = output_combo.currentText()
+    if mode == "text":
+        input_options = {"input_fields": selected_text_inputs()}
+    elif input_combo.currentText() == output_field:
+        showWarning("Input and output must be different.")
+        return False
+    else:
+        input_options = {"input_field": input_combo.currentText()}
+
     instructions = instructions_edit.toPlainText().strip()
     if mode != "tts" and not instructions:
         showWarning("Instructions cannot be empty.")
@@ -525,8 +609,8 @@ def pick_run_options(col, card_ids: list, parent) -> bool:
 
     save_config(
         {
-            "input_field": input_combo.currentText(),
-            "output_field": output_combo.currentText(),
+            **input_options,
+            "output_field": output_field,
             "output_mode": mode,
             "instructions": instructions,
             "api_key": api_key,
@@ -578,12 +662,8 @@ def process_cards(col, card_ids: list) -> tuple[int, int, bool]:
             cancelled = True
             break
         try:
-            i = note.keys().index(cfg["input_field"])
             o = note.keys().index(cfg["output_field"])
-            text = strip_html(note.fields[i]).strip()
-            if not text:
-                raise ValueError("empty input")
-            note.fields[o] = generate_output(text, cfg, note)
+            note.fields[o] = generate_output(note, cfg)
             col.update_note(note)
             ok += 1
         except Exception:
