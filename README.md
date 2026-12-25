@@ -1,48 +1,30 @@
 # Cards GPT (Simple)
 
-In Anki’s **Browse** window, select notes or cards and right-click **Process cards…**. Choose **Text**, **Image** or **Audio**, then pick the input and output fields. Only fields shared by the selection appear. Each note is processed once, even if you selected several of its cards.
+Add pronunciations, example sentences, and illustrations to Anki notes in bulk.
 
-The dialog remembers the last mode you ran. With no saved mode or OpenAI key, it opens on Audio. You can switch modes without losing draft instructions or field choices while the dialog is open.
+In **Browse**, select cards or notes, right-click, and choose **Process cards…**. Choose a mode and map your input to an output field. Click **Process** to update each note once, even if you selected several of its cards.
+
+<img src="media/phonon-example.png" width="460" alt="Audio mode mapping Term to Audio" />
+
+**Each result replaces the entire output field.** The dialog lists only fields shared by all selected notes.
 
 ## Audio
 
-Install [uv](https://docs.astral.sh/uv/getting-started/installation/) once. On macOS with Homebrew, run `brew install uv`. The first run downloads Python 3.12 if needed, the speech dependencies, the [Phonon 31M English model](https://huggingface.co/gradium/phonon-31m-en) and its supporting files. Allow about 100 MB for the model files. The add-on runs speech synthesis locally without an API key or per-clip fees. Note text stays on your computer.
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/) once (`brew install uv` on macOS with Homebrew). The first run downloads [Phonon](https://huggingface.co/gradium/phonon-31m-en), which generates US English MP3s on your computer. No API key or per-clip fees.
 
-<img src="media/phonon-example.png" width="460" alt="Audio mode with Term as the input field and Audio as the output field" />
+To hear both the word and its example sentence, use two audio fields in your card template. Run **Term → Audio**, then **Example → Example Audio**. A single **Undo** reverses the last audio run.
 
-Each run reads one field and replaces the entire **Output Field** with one `[sound:…mp3]` reference. Choose a separate audio field that your card template displays. The input text, its formatting and all other fields stay intact.
+## Text and images
 
-To keep both recordings, run **Term → Audio** and then **Example → Example Audio** using two different destinations. Phonon ignores existing sound tags and pauses between separate text blocks.
+Enter your [OpenAI API key](https://platform.openai.com/api-keys) under **Advanced**. OpenAI bills for usage.
 
-Click **Process** to start. Empty inputs and failed recordings leave the note unchanged and count as failures. Close the progress window to cancel. One **Undo** restores all completed notes. Old media files remain available.
+- **Text** can draw on multiple fields or rewrite one in place. Enable **Batch text requests** to process up to 20 notes per request.
+- **Image** creates an illustration from the text in one field and places it in another.
 
-## Text and Image
+<img src="media/text-example.png" width="48%" alt="Writing an example sentence from a term and definition" /> <img src="media/image-example.png" width="48%" alt="Illustrating a term" />
 
-These modes require an [OpenAI API key](https://platform.openai.com/api-keys). Enter it under **Advanced**. OpenAI bills for API usage.
+## Installation
 
-For **Text**, check one or more fields in the **Input Fields** menu. The add-on sends each field's
-text with its name. You can also choose an input field as the output to rewrite
-it in place, for example by reading Term and Definition and writing to Term.
+Run `./scripts/package.sh` from the repository root. In Anki Desktop (Qt6), go to **Tools → Add-ons → Install from file…**, select the `.ankiaddon` file in `dist/`, and restart Anki.
 
-For large text runs, enable **Advanced → Batch text requests** to share the
-instructions across up to 20 notes per request. The add-on matches results by
-row ID and reports notes with missing or invalid results as failures.
-
-For **Image**, choose one input field and a different destination field. The generated image is saved in Anki's media collection and displayed with an image tag.
-
-<img src="media/text-example.png" width="460" alt="Text generation options" />
-<img src="media/image-example.png" width="460" alt="Image generation options" />
-
-## Install
-
-In a current Qt6 version of Anki Desktop, use **Tools → Add-ons → Install from file…**, select the `.ankiaddon` file and restart Anki.
-
-To build the package from a checkout, run the following in the repository root.
-
-```bash
-./scripts/package.sh
-```
-
-This writes `dist/cards-gpt-simple-<version>.ankiaddon`. Listing copy for [AnkiWeb](https://ankiweb.net/shared/addons/) is in `ankiweb.md`.
-
-For development, link the checkout into Anki's `addons21` directory as `cards_gpt_simple` and restart Anki. Find the directory via **Tools → Add-ons → View Files**. Run the standalone tests with `python3 -m unittest discover -s tests -v`.
+See [configuration options](config.md). Run tests with `python3 -m unittest discover -s tests -v`.
