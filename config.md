@@ -1,8 +1,17 @@
-- **api_key** — required (set in **Advanced** in the dialog)
-- **output_mode** — `text`, `image`, or `tts`
+**Generate audio with Phonon…** runs locally. Install [uv](https://docs.astral.sh/uv/getting-started/installation/) for audio. The dialog saves its most recent choices in `phonon` independently of the GPT settings.
+
+- **phonon.term** — source field for the term.
+- **phonon.audio** — dedicated output field. Its entire contents are replaced.
+- **phonon.example** — optional source for examples. Existing sound tags are replaced inline. Set to `null` to leave this field alone.
+- **phonon.voices** — list of enabled US voices. Defaults to Harper, Marlowe, Zoey, Hadley, Brooklyn and Everly.
+
+**Process cards with GPT…** uses the following settings.
+
+- **api_key** — required for text and images. Set in **Advanced**.
+- **output_mode** — `text` or `image`.
+- **output_field** — destination field.
 - **input_fields** — selected field names for text mode. An empty list uses the saved `input_field`.
-- **input_field** — single source field for image and audio modes.
+- **input_field** — single source field for image mode.
 - **batch_text_requests** — group up to 20 notes per request in Text mode. Off by default.
-- **model** — chat model id (text mode), e.g. `gpt-5.4-mini`
-- **image_model** — image model id, e.g. `gpt-image-2`
-- **tts_voice** — OpenAI TTS voice, e.g. `alloy`
+- **model** — chat model ID, e.g. `gpt-5.4-mini`.
+- **image_model** — image model ID, e.g. `gpt-image-2`.

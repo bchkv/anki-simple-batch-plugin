@@ -6,7 +6,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 DIST="$ROOT/dist"
-FILES=(__init__.py manifest.json config.json config.md ankiweb.md)
+FILES=(__init__.py phonon.py phonon_ui.py phonon_worker.py manifest.json config.json config.md ankiweb.md)
 
 for f in "${FILES[@]}"; do
   if [[ ! -f "$f" ]]; then

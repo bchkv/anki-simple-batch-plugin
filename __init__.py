@@ -37,11 +37,12 @@ from aqt.operations import QueryOp
 from aqt.qt import QFont, Qt
 from aqt.utils import showInfo, showWarning, tooltip
 
-OUTPUT_MODES = ("text", "image", "tts")
-TTS_VOICES = ("alloy", "echo", "fable", "onyx", "nova", "shimmer")
+from .phonon_ui import run_phonon
+
+OUTPUT_MODES = ("text", "image")
 TEXT_BATCH_SIZE = 20
 
-MODE_PROGRESS_LABEL = {"text": "text", "image": "images", "tts": "audio"}
+MODE_PROGRESS_LABEL = {"text": "text", "image": "images"}
 
 HELP_TEXT_READY = (
     "Reads the selected inputs and fills the output field using your instructions."
@@ -84,7 +85,6 @@ DEFAULTS = {
     "batch_text_requests": False,
     "instructions": "Write appropriate content for the output field.",
     "model": "gpt-5.4-mini",
-    "tts_voice": "alloy",
     "image_model": "gpt-image-2",
     "system_prompt": DEFAULT_SYSTEM_PROMPT,
 }
@@ -103,7 +103,11 @@ def config() -> dict:
             cfg["model"] = "gpt-5.4-mini"
         cfg["system_prompt"] = system_prompt_from_config(cfg)
         cfg.setdefault("model", "gpt-5.4-mini")
-        cfg.setdefault("output_mode", "text")
+        cfg.pop("tts_voice", None)
+        if cfg["output_mode"] not in OUTPUT_MODES:
+            # Never reuse the old audio destination for generated text.
+            cfg["output_mode"] = "text"
+            cfg["output_field"] = ""
     if not isinstance(cfg["input_fields"], list) or not cfg["input_fields"]:
         cfg["input_fields"] = [cfg["input_field"]]
     return cfg
@@ -133,8 +137,6 @@ def instructions_from_legacy_prompt(prompt_template: str) -> str:
 def default_instructions(output_field: str, output_mode: str) -> str:
     if output_mode == "image":
         return "Create a clear, factual illustration based on the input."
-    if output_mode == "tts":
-        return ""
     name = output_field.lower()
     if "example" in name or "sentence" in name:
         return "Write one short example sentence that uses the input naturally."
@@ -191,7 +193,7 @@ def clean_model_output(text: str) -> str:
     return text.strip()
 
 
-def openai_request(cfg: dict, path: str, body: dict, binary: bool = False) -> bytes | dict:
+def openai_request(cfg: dict, path: str, body: dict) -> dict:
     data = json.dumps(body).encode()
     req = urllib.request.Request(
         f"https://api.openai.com/v1/{path}",
@@ -210,8 +212,6 @@ def openai_request(cfg: dict, path: str, body: dict, binary: bool = False) -> by
         raise RuntimeError(f"API error ({e.code}): {detail}") from e
     except urllib.error.URLError as e:
         raise RuntimeError(f"Network error: {e}") from e
-    if binary:
-        return raw
     return json.loads(raw.decode())
 
 
@@ -276,6 +276,8 @@ def unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def generate_text_batch(notes: list[Note], cfg: dict) -> list[tuple[Note, str]]:
+    if gpt_output_mode(cfg) != "text":
+        raise ValueError("Batch requests are available only for text.")
     output_field = cfg["output_field"]
     prepared = []
     for note in notes:
@@ -341,27 +343,16 @@ def generate_image(input_text: str, cfg: dict, note: Note) -> str:
     return f'<img src="{written}">'
 
 
-def generate_tts(input_text: str, cfg: dict, note: Note) -> str:
-    audio = openai_request(
-        cfg,
-        "audio/speech",
-        {
-            "model": "tts-1",
-            "voice": cfg.get("tts_voice", "alloy"),
-            "input": input_text,
-        },
-        binary=True,
-    )
-    if not isinstance(audio, bytes):
-        raise RuntimeError("Unexpected TTS response")
-    file_name = media_path(note, cfg["output_field"], "mp3")
-    written = write_media(file_name, audio)
-    return f"[sound:{written}]"
+def gpt_output_mode(cfg: dict) -> str:
+    mode = cfg.get("output_mode", "text")
+    if mode not in OUTPUT_MODES or not cfg.get("output_field"):
+        raise ValueError("Select a text or image output and its destination field.")
+    return mode
 
 
 def generate_output(note: Note, cfg: dict) -> str:
-    mode = cfg.get("output_mode", "text")
-    if mode not in ("image", "tts"):
+    mode = gpt_output_mode(cfg)
+    if mode == "text":
         inputs = read_text_inputs(note, cfg)
         result = request_text(build_user_prompt(inputs, cfg), cfg)
         return text_output(note, inputs, cfg["output_field"], result)
@@ -369,9 +360,7 @@ def generate_output(note: Note, cfg: dict) -> str:
     input_text = strip_html(note[cfg["input_field"]]).strip()
     if not input_text:
         raise ValueError("Empty input")
-    if mode == "image":
-        return generate_image(input_text, cfg, note)
-    return generate_tts(input_text, cfg, note)
+    return generate_image(input_text, cfg, note)
 
 
 def common_fields(col, card_ids: list) -> list[str]:
@@ -440,16 +429,12 @@ def pick_run_options(col, card_ids: list, parent) -> bool:
     mode_group = QButtonGroup(dialog)
     mode_radios: dict[str, QRadioButton] = {}
     for i, mode in enumerate(OUTPUT_MODES):
-        label = {"text": "Text", "image": "Image", "tts": "Audio (TTS)"}[mode]
-        radio = QRadioButton(label, mode_row)
+        radio = QRadioButton(mode.title(), mode_row)
         mode_group.addButton(radio, i)
         mode_radios[mode] = radio
         mode_layout.addWidget(radio)
-    saved_mode = cfg.get("output_mode", "text")
-    if saved_mode in mode_radios:
-        mode_radios[saved_mode].setChecked(True)
-    else:
-        mode_radios["text"].setChecked(True)
+    saved_mode = cfg["output_mode"]
+    mode_radios[saved_mode].setChecked(True)
 
     instructions_edit = QTextEdit(dialog)
     instructions_edit.setMinimumHeight(72)
@@ -467,14 +452,7 @@ def pick_run_options(col, card_ids: list, parent) -> bool:
         batch_checkbox.setVisible(is_text)
         if not api_key_edit.text().strip():
             return
-        is_tts = mode == "tts"
-        instructions_edit.setEnabled(not is_tts)
-        if is_tts:
-            instructions_edit.setPlainText("")
-            instructions_edit.setPlaceholderText(
-                "Audio uses the input field text directly."
-            )
-        elif mode == "image":
+        if mode == "image":
             if not instructions_edit.toPlainText().strip():
                 instructions_edit.setPlainText(
                     default_instructions(output_combo.currentText(), "image")
@@ -530,15 +508,6 @@ def pick_run_options(col, card_ids: list, parent) -> bool:
     image_model_edit.setText(cfg.get("image_model", DEFAULTS["image_model"]))
     image_model_edit.setPlaceholderText("e.g. gpt-image-2")
 
-    voice_combo = QComboBox(advanced_panel)
-    voice_combo.addItems(list(TTS_VOICES))
-    voice = cfg.get("tts_voice", DEFAULTS["tts_voice"])
-    if voice in TTS_VOICES:
-        voice_combo.setCurrentText(voice)
-    else:
-        voice_combo.setEditable(True)
-        voice_combo.setCurrentText(voice)
-
     system_label = QLabel("System prompt", advanced_panel)
     system_edit = QTextEdit(advanced_panel)
     system_edit.setPlainText(system_prompt_from_config(cfg))
@@ -566,7 +535,6 @@ def pick_run_options(col, card_ids: list, parent) -> bool:
     advanced_layout.addRow("Chat model", model_edit)
     advanced_layout.addRow(batch_checkbox)
     advanced_layout.addRow("Image model", image_model_edit)
-    advanced_layout.addRow("TTS voice", voice_combo)
     advanced_layout.addRow(system_label, system_edit)
     advanced_layout.addRow(restore_advanced_btn)
 
@@ -583,11 +551,12 @@ def pick_run_options(col, card_ids: list, parent) -> bool:
     help_frame.setStyleSheet(
         "QFrame { background-color: palette(alternate-base); "
         "border: 1px solid palette(mid); border-radius: 4px; }"
-        "QLabel { background: transparent; color: palette(text); }"
+        "QLabel { background: transparent; border: none; color: palette(text); }"
     )
     help_layout.addWidget(help_label)
 
     layout = QFormLayout(dialog)
+    layout.setVerticalSpacing(9)
     layout.addRow(help_frame)
     layout.addRow(input_label, input_controls)
     layout.addRow("Output field", output_combo)
@@ -629,7 +598,7 @@ def pick_run_options(col, card_ids: list, parent) -> bool:
         model_edit.setEnabled(ready)
         batch_checkbox.setEnabled(ready)
         image_model_edit.setEnabled(ready)
-        voice_combo.setEnabled(ready)
+        instructions_edit.setEnabled(ready)
         restore_advanced_btn.setEnabled(ready)
         system_label.setEnabled(ready)
         advanced_toggle.setEnabled(ready)
@@ -638,7 +607,6 @@ def pick_run_options(col, card_ids: list, parent) -> bool:
             api_key_edit.setStyleSheet("")
         else:
             api_key_edit.setStyleSheet(API_KEY_HIGHLIGHT_STYLE)
-            instructions_edit.setEnabled(False)
             system_edit.setEnabled(False)
             advanced_toggle.setChecked(True)
             on_advanced_toggled(True)
@@ -666,7 +634,7 @@ def pick_run_options(col, card_ids: list, parent) -> bool:
         input_options = {"input_field": input_combo.currentText()}
 
     instructions = instructions_edit.toPlainText().strip()
-    if mode != "tts" and not instructions:
+    if not instructions:
         showWarning("Instructions cannot be empty.")
         return False
 
@@ -682,7 +650,6 @@ def pick_run_options(col, card_ids: list, parent) -> bool:
 
     model = model_edit.text().strip() or DEFAULTS["model"]
     image_model = image_model_edit.text().strip() or DEFAULTS["image_model"]
-    tts_voice = voice_combo.currentText().strip() or DEFAULTS["tts_voice"]
 
     save_config(
         {
@@ -694,7 +661,6 @@ def pick_run_options(col, card_ids: list, parent) -> bool:
             "api_key": api_key,
             "model": model,
             "image_model": image_model,
-            "tts_voice": tts_voice,
             "system_prompt": system_prompt,
         }
     )
@@ -721,8 +687,8 @@ def process_cards(col, card_ids: list, cfg: dict | None = None) -> tuple[int, in
     if total == 0:
         return 0, 0, False
 
-    mode = cfg.get("output_mode", "text")
-    kind = MODE_PROGRESS_LABEL.get(mode, "cards")
+    mode = gpt_output_mode(cfg)
+    kind = MODE_PROGRESS_LABEL[mode]
     batch_size = TEXT_BATCH_SIZE if mode == "text" and cfg["batch_text_requests"] else 1
     output_field = cfg["output_field"]
 
@@ -816,6 +782,14 @@ def on_browser_menu(browser_window: browser.Browser, menu: QMenu) -> None:
         QueryOp(parent=mw, op=op, success=on_success).run_in_background()
 
     action.triggered.connect(run)
+
+    audio_action = QAction("Generate audio with Phonon…", menu)
+    menu.addAction(audio_action)
+
+    def run_audio() -> None:
+        run_phonon(browser_window, config().get("phonon", {}), save_config)
+
+    audio_action.triggered.connect(run_audio)
 
 
 gui_hooks.browser_will_show_context_menu.append(on_browser_menu)
