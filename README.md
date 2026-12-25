@@ -70,6 +70,10 @@ text with its name. You can also choose an input field as the output to rewrite
 it in place, for example by reading Term and Definition and writing to Term.
 When the selection spans note types, the dialog shows their shared fields.
 
+For large text runs, enable **Advanced → Batch text requests** to share the
+instructions across up to 20 notes per request. The add-on matches results by
+row ID and reports notes with missing or invalid results as failures.
+
 **Image** and **Audio** use one input field.
 
 ## Output types

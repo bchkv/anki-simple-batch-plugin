@@ -2,6 +2,7 @@
 - **output_mode** — `text`, `image`, or `tts`
 - **input_fields** — selected field names for text mode. An empty list uses the saved `input_field`.
 - **input_field** — single source field for image and audio modes.
+- **batch_text_requests** — group up to 20 notes per request in Text mode. Off by default.
 - **model** — chat model id (text mode), e.g. `gpt-5.4-mini`
 - **image_model** — image model id, e.g. `gpt-image-2`
 - **tts_voice** — OpenAI TTS voice, e.g. `alloy`

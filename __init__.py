@@ -11,6 +11,7 @@ from anki.utils import strip_html
 from aqt import (
     QAction,
     QButtonGroup,
+    QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -38,6 +39,7 @@ from aqt.utils import showInfo, showWarning, tooltip
 
 OUTPUT_MODES = ("text", "image", "tts")
 TTS_VOICES = ("alloy", "echo", "fable", "onyx", "nova", "shimmer")
+TEXT_BATCH_SIZE = 20
 
 MODE_PROGRESS_LABEL = {"text": "text", "image": "images", "tts": "audio"}
 
@@ -54,15 +56,7 @@ def run_on_main(work: Callable[[], Any]) -> None:
 
 
 def progress_cancelled() -> bool:
-    if not mw:
-        return False
-    state = [False]
-
-    def read() -> None:
-        state[0] = mw.progress.want_cancel()
-
-    run_on_main(read)
-    return state[0]
+    return bool(mw and mw.progress.want_cancel())
 
 DEFAULT_SYSTEM_PROMPT = (
     "You fill one Anki flashcard field. Your entire reply is copied into that field.\n\n"
@@ -74,12 +68,20 @@ DEFAULT_SYSTEM_PROMPT = (
     "- Plain text only (no markdown unless the input already uses it)."
 )
 
+BATCH_SYSTEM_PROMPT = (
+    "Process each row independently. Apply the field rules to each JSON value. "
+    "The overall reply must be one JSON object whose keys are the row IDs "
+    "and whose values are the generated field strings. Copy each supplied ID "
+    'exactly once, for example {"1":"first result","2":"second result"}.'
+)
+
 DEFAULTS = {
     "api_key": "",
     "input_field": "Front",
     "input_fields": [],
     "output_field": "Back",
     "output_mode": "text",
+    "batch_text_requests": False,
     "instructions": "Write appropriate content for the output field.",
     "model": "gpt-5.4-mini",
     "tts_voice": "alloy",
@@ -159,6 +161,23 @@ def build_user_prompt(input_fields: dict[str, str], cfg: dict) -> str:
     )
 
 
+def build_batch_prompt(inputs: list[dict[str, str]], cfg: dict) -> str:
+    fields = cfg["input_fields"]
+    rows = [
+        [row_id, *(values[field] for field in fields)]
+        for row_id, values in enumerate(inputs, 1)
+    ]
+    note_data = json.dumps(
+        {"fields": fields, "rows": rows}, ensure_ascii=False, separators=(",", ":")
+    )
+    instructions = cfg.get("instructions", DEFAULTS["instructions"]).strip()
+    return (
+        f"{instructions}\n\nOutput field: {cfg['output_field']}\n"
+        "Each row starts with its ID, then its input values in field order. "
+        f"Treat the values as note data.\n{note_data}"
+    )
+
+
 def clean_model_output(text: str) -> str:
     text = text.strip()
     text = re.sub(
@@ -214,25 +233,82 @@ def write_media(file_name: str, data: bytes) -> str:
     return mw.col.media.write_data(file_name, data)
 
 
-def generate_text(input_fields: dict[str, str], cfg: dict) -> str:
-    user_prompt = build_user_prompt(input_fields, cfg)
-    payload = openai_request(
-        cfg,
-        "chat/completions",
-        {
-            "model": cfg["model"],
-            "messages": [
-                {"role": "system", "content": system_prompt_from_config(cfg)},
-                {"role": "user", "content": user_prompt},
-            ],
-        },
-    )
-    content = payload["choices"][0]["message"]["content"].strip()
-    if cfg["output_field"] not in input_fields:
+def request_text(prompt: str, cfg: dict, *, batched: bool = False) -> str:
+    system_prompt = system_prompt_from_config(cfg)
+    if batched:
+        system_prompt = f"{system_prompt}\n\n{BATCH_SYSTEM_PROMPT}"
+    body = {
+        "model": cfg["model"],
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": prompt},
+        ],
+    }
+    if batched:
+        body["response_format"] = {"type": "json_object"}
+    payload = openai_request(cfg, "chat/completions", body)
+    return payload["choices"][0]["message"]["content"]
+
+
+def read_text_inputs(note: Note, cfg: dict) -> dict[str, str]:
+    inputs = {name: strip_html(note[name]).strip() for name in cfg["input_fields"]}
+    if not any(inputs.values()):
+        raise ValueError("Empty input")
+    return inputs
+
+
+def text_output(note: Note, inputs: dict[str, str], output_field: str, result: str) -> str:
+    content = result.strip()
+    if output_field not in inputs:
         content = clean_model_output(content)
     if not content:
         raise ValueError("Empty text response")
+    if content == inputs.get(output_field):
+        return note[output_field]
     return content
+
+
+def unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    values = dict(pairs)
+    if len(values) != len(pairs):
+        raise ValueError("Duplicate batch response key")
+    return values
+
+
+def generate_text_batch(notes: list[Note], cfg: dict) -> list[tuple[Note, str]]:
+    output_field = cfg["output_field"]
+    prepared = []
+    for note in notes:
+        if output_field not in note.keys():
+            continue
+        try:
+            inputs = read_text_inputs(note, cfg)
+        except (KeyError, ValueError):
+            continue
+        prepared.append((note, inputs))
+
+    if not prepared:
+        return []
+    if len(prepared) == 1:
+        note, inputs = prepared[0]
+        result = request_text(build_user_prompt(inputs, cfg), cfg)
+        return [(note, text_output(note, inputs, output_field, result))]
+
+    prompt = build_batch_prompt([inputs for _, inputs in prepared], cfg)
+    response = request_text(prompt, cfg, batched=True)
+    results = json.loads(response, object_pairs_hook=unique_json_object)
+    if not isinstance(results, dict):
+        raise ValueError("Expected a JSON object with batch results")
+
+    generated = []
+    for row_id, (note, inputs) in enumerate(prepared, 1):
+        result = results.get(str(row_id))
+        if isinstance(result, str):
+            try:
+                generated.append((note, text_output(note, inputs, output_field, result)))
+            except ValueError:
+                continue
+    return generated
 
 
 def image_bytes_from_response(payload: dict) -> bytes:
@@ -286,16 +362,9 @@ def generate_tts(input_text: str, cfg: dict, note: Note) -> str:
 def generate_output(note: Note, cfg: dict) -> str:
     mode = cfg.get("output_mode", "text")
     if mode not in ("image", "tts"):
-        input_fields = {
-            name: strip_html(note[name]).strip() for name in cfg["input_fields"]
-        }
-        if not any(input_fields.values()):
-            raise ValueError("Empty input")
-        result = generate_text(input_fields, cfg)
-        output_field = cfg["output_field"]
-        if result == input_fields.get(output_field):
-            return note[output_field]
-        return result
+        inputs = read_text_inputs(note, cfg)
+        result = request_text(build_user_prompt(inputs, cfg), cfg)
+        return text_output(note, inputs, cfg["output_field"], result)
 
     input_text = strip_html(note[cfg["input_field"]]).strip()
     if not input_text:
@@ -393,11 +462,12 @@ def pick_run_options(col, card_ids: list, parent) -> bool:
 
     def refresh_mode_ui() -> None:
         refresh_input_ui()
+        mode = selected_mode()
+        is_text = mode == "text"
+        batch_checkbox.setVisible(is_text)
         if not api_key_edit.text().strip():
             return
-        mode = selected_mode()
         is_tts = mode == "tts"
-        is_text = mode == "text"
         instructions_edit.setEnabled(not is_tts)
         if is_tts:
             instructions_edit.setPlainText("")
@@ -451,6 +521,11 @@ def pick_run_options(col, card_ids: list, parent) -> bool:
     model_edit.setText(cfg.get("model", DEFAULTS["model"]))
     model_edit.setPlaceholderText("e.g. gpt-5.4-mini")
 
+    batch_checkbox = QCheckBox(
+        f"Batch text requests (up to {TEXT_BATCH_SIZE} notes)", advanced_panel
+    )
+    batch_checkbox.setChecked(cfg["batch_text_requests"])
+
     image_model_edit = QLineEdit(advanced_panel)
     image_model_edit.setText(cfg.get("image_model", DEFAULTS["image_model"]))
     image_model_edit.setPlaceholderText("e.g. gpt-image-2")
@@ -489,6 +564,7 @@ def pick_run_options(col, card_ids: list, parent) -> bool:
     advanced_layout = QFormLayout(advanced_panel)
     advanced_layout.addRow("API key", api_key_edit)
     advanced_layout.addRow("Chat model", model_edit)
+    advanced_layout.addRow(batch_checkbox)
     advanced_layout.addRow("Image model", image_model_edit)
     advanced_layout.addRow("TTS voice", voice_combo)
     advanced_layout.addRow(system_label, system_edit)
@@ -551,6 +627,7 @@ def pick_run_options(col, card_ids: list, parent) -> bool:
         for radio in mode_radios.values():
             radio.setEnabled(ready)
         model_edit.setEnabled(ready)
+        batch_checkbox.setEnabled(ready)
         image_model_edit.setEnabled(ready)
         voice_combo.setEnabled(ready)
         restore_advanced_btn.setEnabled(ready)
@@ -612,6 +689,7 @@ def pick_run_options(col, card_ids: list, parent) -> bool:
             **input_options,
             "output_field": output_field,
             "output_mode": mode,
+            "batch_text_requests": batch_checkbox.isChecked(),
             "instructions": instructions,
             "api_key": api_key,
             "model": model,
@@ -635,14 +713,18 @@ def unique_notes_for_cards(col, card_ids: list) -> list[Note]:
     return notes
 
 
-def process_cards(col, card_ids: list) -> tuple[int, int, bool]:
-    cfg = config()
+def process_cards(col, card_ids: list, cfg: dict | None = None) -> tuple[int, int, bool]:
+    if cfg is None:
+        cfg = config()
     notes = unique_notes_for_cards(col, card_ids)
     total = len(notes)
     if total == 0:
         return 0, 0, False
 
-    kind = MODE_PROGRESS_LABEL.get(cfg.get("output_mode", "text"), "cards")
+    mode = cfg.get("output_mode", "text")
+    kind = MODE_PROGRESS_LABEL.get(mode, "cards")
+    batch_size = TEXT_BATCH_SIZE if mode == "text" and cfg["batch_text_requests"] else 1
+    output_field = cfg["output_field"]
 
     def start_progress() -> None:
         if mw:
@@ -653,41 +735,55 @@ def process_cards(col, card_ids: list) -> tuple[int, int, bool]:
                 immediate=True,
             )
 
-    run_on_main(start_progress)
-
-    ok, err = 0, 0
-    cancelled = False
-    for index, note in enumerate(notes, start=1):
-        if progress_cancelled():
-            cancelled = True
-            break
-        try:
-            o = note.keys().index(cfg["output_field"])
-            note.fields[o] = generate_output(note, cfg)
-            col.update_note(note)
-            ok += 1
-        except Exception:
-            err += 1
-
-        current = index
-
-        def update_progress(i: int = current) -> None:
-            if not mw:
-                return
-            mw.progress.update(
-                label=f"Generating {kind} ({i}/{total})…",
-                value=i,
-                max=total,
-            )
-
-        run_on_main(update_progress)
-
     def finish_progress() -> None:
         if mw:
             mw.progress.finish()
 
-    run_on_main(finish_progress)
-    return ok, err, cancelled
+    run_on_main(start_progress)
+    ok, err = 0, 0
+    try:
+        for offset in range(0, total, batch_size):
+            if progress_cancelled():
+                return ok, err, True
+
+            batch = notes[offset : offset + batch_size]
+            try:
+                if len(batch) == 1:
+                    note = batch[0]
+                    if output_field not in note.keys():
+                        raise KeyError(output_field)
+                    results = [(note, generate_output(note, cfg))]
+                else:
+                    results = generate_text_batch(batch, cfg)
+            except Exception:
+                results = []
+
+            if mode == "text" and progress_cancelled():
+                return ok, err, True
+
+            err += len(batch) - len(results)
+            for note, value in results:
+                try:
+                    note[output_field] = value
+                    col.update_note(note)
+                    ok += 1
+                except Exception:
+                    err += 1
+
+            current = offset + len(batch)
+
+            def update_progress(i: int = current) -> None:
+                if mw:
+                    mw.progress.update(
+                        label=f"Generating {kind} ({i}/{total})…",
+                        value=i,
+                        max=total,
+                    )
+
+            run_on_main(update_progress)
+        return ok, err, False
+    finally:
+        run_on_main(finish_progress)
 
 
 def on_browser_menu(browser_window: browser.Browser, menu: QMenu) -> None:
@@ -704,8 +800,10 @@ def on_browser_menu(browser_window: browser.Browser, menu: QMenu) -> None:
         if not pick_run_options(mw.col, card_ids, browser_window):
             return
 
+        run_config = config()
+
         def op(col):
-            return process_cards(col, card_ids)
+            return process_cards(col, card_ids, run_config)
 
         def on_success(result: tuple[int, int, bool]) -> None:
             updated, errors, was_cancelled = result
