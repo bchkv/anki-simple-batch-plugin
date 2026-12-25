@@ -24,7 +24,7 @@ class PhononTests(unittest.TestCase):
         )
         self.speak = Mock(return_value=b"term")
         self.progress = Progress()
-        self.settings = Settings("Term", "Audio", "Example")
+        self.settings = Settings("Term", "Audio")
 
     def process(self, *ids):
         return process_notes(self.col, ids, self.settings, self.speak, self.progress)
@@ -32,9 +32,9 @@ class PhononTests(unittest.TestCase):
     def test_invalid_fields_prevent_writes(self):
         self.notes[1] = Note("a", "cup")
         for settings in (
-            Settings("Term", "Term", None),
-            Settings("Term", "Audio", "Audio"),
-            Settings("Term", "Audio", "Term"),
+            Settings("Term", "Term"),
+            Settings("", "Audio"),
+            Settings("Term", ""),
         ):
             with self.subTest(settings=settings), self.assertRaises(ValueError):
                 self.settings = settings
@@ -75,24 +75,24 @@ class PhononTests(unittest.TestCase):
         self.assertEqual(self.notes[3]["Audio"], "[sound:neospeech.mp3]")
         self.assertEqual(self.speak.call_count, 3)
 
-    def test_one_voice_and_one_example_clip_preserve_html_on_reruns(self):
-        html = "<div>Take a <i>break</i>.</div><div>Enjoy your break.</div>"
-        note = self.notes[1] = Note(
-            "abc", "break", example="[sound:one.mp3]" + html + "[sound:two.mp3]"
+    def test_example_input_makes_one_clip_without_changing_source_html(self):
+        self.settings = Settings("Example", "Audio")
+        html = (
+            "[sound:one.mp3]<div>Take a <i>break</i>.</div>"
+            "<div>Enjoy your break.</div>[sound:two.mp3]"
         )
-        self.speak.side_effect = [b"term", b"examples"] * 2
+        note = self.notes[1] = Note("abc", "break", "[sound:previous.mp3]", html)
+        self.speak.return_value = b"examples"
         for _ in range(2):
             self.process(1)
-            self.assertEqual(note["Audio"], "[sound:term.mp3]")
-            self.assertEqual(note["Example"], html + "[sound:examples.mp3]")
-        voice = voice_for(note.guid)
+            self.assertEqual(
+                note,
+                {"Term": "break", "Audio": "[sound:examples.mp3]", "Example": html},
+            )
+        self.assertEqual(self.col.media.write_data.call_count, 2)
         self.assertEqual(
             self.speak.call_args_list,
-            [
-                call(voice, ["break"]),
-                call(voice, ["Take a break.", "Enjoy your break."]),
-            ]
-            * 2,
+            [call(voice_for("abc"), ["Take a break.", "Enjoy your break."])] * 2,
         )
 
     def test_multiple_save_batches_share_one_undo_entry(self):
@@ -117,44 +117,70 @@ class PhononTests(unittest.TestCase):
         self.assertEqual(self.saved, [self.notes[0]])
         self.assertEqual(self.speak.call_count, 2)
 
-    def test_examples_can_be_disabled(self):
-        self.settings = Settings("Term", "Audio", None)
+    def test_term_input_leaves_example_untouched(self):
         example = "Time for tea. [sound:original.mp3]"
         self.notes[1] = Note("abc", "tea", example=example)
         self.process(1)
         self.speak.assert_called_once_with(voice_for("abc"), ["tea"])
-        self.assertEqual(self.saved[0]["Example"], example)
+        self.assertEqual(
+            self.saved[0],
+            {"Term": "tea", "Audio": "[sound:term.mp3]", "Example": example},
+        )
 
-    def test_empty_term_does_not_overwrite_media_or_stop_batch(self):
-        self.notes[1] = Note("a", "<br>&nbsp;[sound:old.mp3]", "[sound:keep.mp3]")
-        self.notes[2] = Note("b", "coffee")
+    def test_custom_field_pair_only_changes_chosen_destination(self):
+        self.settings = Settings("Sentence", "Pronunciation")
+        note = self.notes[1] = Note("a", "cup", "[sound:keep.mp3]", "Two cups.")
+        note.update(Sentence="A cup of tea.", Pronunciation="[sound:replace.mp3]")
+        original = dict(note)
+        self.process(1)
+        self.speak.assert_called_once_with(voice_for("a"), ["A cup of tea."])
+        self.assertEqual(note, {**original, "Pronunciation": "[sound:term.mp3]"})
+
+    def test_empty_source_does_not_fall_back_to_term_or_stop_batch(self):
+        self.settings = Settings("Example", "Audio")
+        self.notes[1] = Note(
+            "a", "cup", "[sound:keep.mp3]", "<br>&nbsp;[sound:old.mp3]"
+        )
+        self.notes[2] = Note("b", "coffee", example="Fresh coffee.")
         result = self.process(1, 2)
         self.assertEqual((result.updated, result.failed), (1, 1))
         self.assertEqual(self.notes[1]["Audio"], "[sound:keep.mp3]")
         self.assertEqual(self.saved, [self.notes[2]])
-        self.speak.assert_called_once()
+        self.speak.assert_called_once_with(voice_for("b"), ["Fresh coffee."])
 
-    def test_example_failure_leaves_entire_note_intact_and_continues(self):
+    def test_synthesis_failure_leaves_entire_note_intact_and_continues(self):
         note = self.notes[1] = Note("a", "cup", "[sound:keep.mp3]", "A cup of tea.")
         original = dict(note)
         self.notes[2] = Note("b", "coffee")
-        self.speak.side_effect = [b"term", ValueError("silent clip"), b"next"]
+        self.speak.side_effect = [ValueError("silent clip"), b"next"]
         result = self.process(1, 2)
         self.assertEqual((result.updated, result.failed), (1, 1))
         self.assertEqual(note, original)
         self.assertEqual(self.saved, [self.notes[2]])
 
-    def test_cancelling_mid_example_saves_only_completed_notes(self):
+    def test_cancelling_mid_clip_saves_only_completed_notes(self):
         self.notes[1] = Note("a", "cup")
         self.notes[2] = Note("b", "tea", "[sound:keep.mp3]", "Tea is ready.")
         self.notes[3] = Note("c", "coffee")
-        self.speak.side_effect = [b"first", b"second", CancelledError()]
+        self.speak.side_effect = [b"first", CancelledError()]
         result = self.process(1, 2, 3)
         self.assertTrue(result.cancelled)
         self.assertEqual((result.updated, result.failed), (1, 0))
         self.assertEqual(self.saved, [self.notes[1]])
         self.assertEqual(self.notes[2]["Audio"], "[sound:keep.mp3]")
         self.assertEqual(self.notes[3]["Audio"], "")
+
+    def test_cancellation_after_synthesis_prevents_media_and_note_writes(self):
+        def cancel(voice, parts):
+            self.progress.cancelled.set()
+            return b"discard"
+
+        note = self.notes[1] = Note("a", "cup", "[sound:keep.mp3]")
+        self.speak.side_effect = cancel
+        self.assertTrue(self.process(1).cancelled)
+        self.assertEqual(note["Audio"], "[sound:keep.mp3]")
+        self.col.media.write_data.assert_not_called()
+        self.col.update_notes.assert_not_called()
 
     def test_cancel_before_start_prevents_generation(self):
         self.notes[1] = Note("a", "cup")

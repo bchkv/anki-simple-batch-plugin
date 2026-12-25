@@ -23,15 +23,14 @@ SOUND = re.compile(r"\[sound:[^\]]+\]", re.IGNORECASE)
 
 @dataclass(frozen=True)
 class Settings:
-    term: str
-    audio: str
-    example: str | None
+    input_field: str
+    output_field: str
 
     def validate(self) -> None:
-        if not self.term or not self.audio:
-            raise ValueError("Choose a term field and an audio field.")
-        if self.term == self.audio or self.example in (self.term, self.audio):
-            raise ValueError("Choose a different field for each role.")
+        if not self.input_field or not self.output_field:
+            raise ValueError("Choose an input and output field.")
+        if self.input_field == self.output_field:
+            raise ValueError("Choose a different output field.")
 
 
 @dataclass
@@ -90,26 +89,14 @@ def _sound_tag(media, voice, data):
 
 
 def _voice_note(note, media, settings, speak, progress):
-    term = speech_parts(note[settings.term])
-    if not term:
-        raise ValueError(f"No text in {settings.term}.")
-    example = note[settings.example] if settings.example else ""
-    parts = speech_parts(example)
+    parts = speech_parts(note[settings.input_field])
+    if not parts:
+        raise ValueError(f"No text in {settings.input_field}.")
     voice = voice_for(note.guid)
-
-    # Finish both recordings before changing either field.
-    audio = speak(voice, term)
+    audio = speak(voice, parts)
     if progress.cancelled.is_set():
         raise CancelledError
-    examples = speak(voice, parts) if parts else None
-    if progress.cancelled.is_set():
-        raise CancelledError
-
-    tag = _sound_tag(media, voice, audio)
-    if examples:
-        example_tag = _sound_tag(media, voice, examples)
-        note[settings.example] = SOUND.sub("", example) + example_tag
-    note[settings.audio] = tag
+    note[settings.output_field] = _sound_tag(media, voice, audio)
 
 
 def process_notes(

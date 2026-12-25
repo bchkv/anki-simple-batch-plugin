@@ -2,9 +2,8 @@
 
 **Audio** runs locally with Phonon. Install [uv](https://docs.astral.sh/uv/getting-started/installation/) for audio. The dialog saves its most recent choices in `phonon` independently of the GPT settings.
 
-- **phonon.term** — source field for the term.
-- **phonon.audio** — dedicated output field. Its entire contents are replaced.
-- **phonon.example** — optional source for examples. Existing sound tags are replaced inline. Set to `null` to leave this field alone.
+- **phonon.input_field** — source text for one recording per note.
+- **phonon.output_field** — a separate field whose contents are replaced with the recording.
 
 **Text and Image** use the following settings.
 

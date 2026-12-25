@@ -16,12 +16,9 @@ from aqt import (
     QDialog,
     QDialogButtonBox,
     QFormLayout,
-    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QListWidget,
-    QListWidgetItem,
     QMenu,
     QPushButton,
     QTextEdit,
@@ -33,18 +30,16 @@ from aqt import (
     mw,
 )
 from aqt.operations import QueryOp
-from aqt.qt import QPalette, Qt, pyqtSignal
+from aqt.qt import QGridLayout, QSizePolicy, Qt, pyqtSignal
 from aqt.utils import showInfo, showWarning, tooltip
 
-from .phonon_ui import PhononPanel, run_phonon
+from .phonon import Settings as AudioSettings
+from .phonon_ui import run_phonon
 
 GPT_MODES = ("text", "image")
 TEXT_BATCH_SIZE = 20
 
 MODE_PROGRESS_LABEL = {"text": "text", "image": "images"}
-
-HELP_TEXT_NEEDS_KEY = "Enter your OpenAI API key in Advanced to continue."
-API_KEY_HIGHLIGHT_STYLE = "QLineEdit { border: 2px solid #c9a227; }"
 
 
 def run_on_main(work: Callable[[], Any]) -> None:
@@ -103,9 +98,14 @@ def config() -> dict:
         cfg["system_prompt"] = system_prompt_from_config(cfg)
         cfg.setdefault("model", "gpt-5.4-mini")
         cfg.pop("tts_voice", None)
-        if isinstance(cfg.get("phonon"), dict):
-            cfg["phonon"] = dict(cfg["phonon"])
-            cfg["phonon"].pop("voices", None)
+        # Only the two mapped fields survive upgrades from the old audio panel.
+        audio = cfg.get("phonon")
+        if isinstance(audio, dict):
+            cfg["phonon"] = {
+                key: audio.get(key, audio.get(old))
+                for key, old in (("input_field", "term"), ("output_field", "audio"))
+                if key in audio or old in audio
+            }
         if cfg["output_mode"] not in GPT_MODES:
             # Never reuse the old audio destination for generated text.
             cfg["output_mode"] = "text"
@@ -381,30 +381,99 @@ def shared_fields(col, note_ids):
     return fields or []
 
 
-class GptPanel(QWidget):
+class FieldMapping(QWidget):
+    """The same left-to-right mapping for every mode."""
+
     changed = pyqtSignal()
 
-    def __init__(self, names, cfg):
+    def __init__(self, names, saved):
         super().__init__()
+        self.layout_box = QVBoxLayout(self)
+        self.layout_box.setContentsMargins(0, 0, 0, 0)
+        self.layout_box.setSpacing(12)
+        self.fields = QGridLayout()
+        self.fields.setContentsMargins(0, 0, 0, 0)
+        self.fields.setColumnStretch(0, 1)
+        self.fields.setColumnStretch(2, 1)
+        self.fields.setHorizontalSpacing(12)
+        self.fields.setVerticalSpacing(6)
+        self.layout_box.addLayout(self.fields)
+
+        def combo(column, label, choice):
+            box = QComboBox()
+            box.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+            box.setMinimumHeight(28)
+            box.setPlaceholderText("Choose a field")
+            box.addItems(names)
+            box.setCurrentIndex(box.findText(choice))
+            caption = QLabel(label)
+            caption.setBuddy(box)
+            self.fields.addWidget(caption, 0, column)
+            self.fields.addWidget(box, 1, column)
+            box.currentIndexChanged.connect(self.changed.emit)
+            return box, caption
+
+        source = saved.get("input_field")
+        if source not in names:
+            source = "Term" if "Term" in names else names[0]
+        self.input_combo, self.input_label = combo(0, "Input Field", source)
+        arrow = QLabel("→")
+        arrow.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.fields.addWidget(arrow, 1, 1)
+        self.output_combo, _ = combo(2, "Output Field", saved.get("output_field") or "")
+
+    def settings(self):
+        return AudioSettings(
+            self.input_combo.currentText(), self.output_combo.currentText()
+        )
+
+    def validate(self):
+        self.settings().validate()
+
+
+class InputMenu(QMenu):
+    def mouseReleaseEvent(self, event):
+        # Keep the checklist open while the user picks several inputs.
+        action = self.actionAt(event.pos())
+        if (
+            action
+            and action.isCheckable()
+            and event.button() == Qt.MouseButton.LeftButton
+        ):
+            action.trigger()
+            return
+        super().mouseReleaseEvent(event)
+
+
+class GptPanel(FieldMapping):
+    def __init__(self, names, cfg):
+        super().__init__(names, cfg)
         self._mode = cfg["output_mode"]
-        self.input_list = QListWidget()
-        self.input_list.setMaximumHeight(140)
         checked = set(names).intersection(cfg["input_fields"])
         if not checked:
             checked = {"Term" if "Term" in names else names[0]}
+        self.multiple = QPushButton()
+        self.multiple.setAutoDefault(False)
+        self.multiple.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed
+        )
+        self.multiple.setMinimumHeight(28)
+        self.multiple.setStyleSheet(
+            "QPushButton {text-align: left; padding-left: 7px;}"
+        )
+        self.fields.addWidget(self.multiple, 1, 0)
+        menu = InputMenu(self.multiple)
+        self.multiple.setMenu(menu)
+        self.input_actions = []
         for name in names:
-            item = QListWidgetItem(name, self.input_list)
-            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            item.setCheckState(
-                Qt.CheckState.Checked if name in checked else Qt.CheckState.Unchecked
-            )
+            action = menu.addAction(name.replace("&", "&&"))
+            action.setData(name)
+            action.setCheckable(True)
+            action.setChecked(name in checked)
+            action.toggled.connect(self.update_inputs)
+            self.input_actions.append(action)
+        self.update_inputs()
 
-        self.input_combo = QComboBox()
-        self.input_combo.addItems(names)
-        self.input_combo.setCurrentText(cfg["input_field"])
-        self.output_combo = QComboBox()
-        self.output_combo.setPlaceholderText("Choose a field")
-        self.output_combo.addItems(names)
         self.instructions_edit = QTextEdit()
         self.instructions_edit.setAcceptRichText(False)
         self.instructions_edit.setMinimumHeight(72)
@@ -457,42 +526,33 @@ class GptPanel(QWidget):
         self.options.addRow("System prompt", self.system_edit)
         self.options.addRow(self.restore)
 
-        self.form = QFormLayout(self)
-        self.form.setContentsMargins(0, 0, 0, 0)
-        self.form.setVerticalSpacing(10)
-        self.form.setFieldGrowthPolicy(
-            QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow
-        )
-        self.form.addRow("Input fields", self.input_list)
-        self.form.addRow("Input field", self.input_combo)
-        self.form.addRow("Output field", self.output_combo)
-        self.form.addRow("Instructions", self.instructions_edit)
-        self.form.addRow(self.advanced_toggle)
-        self.form.addRow(self.advanced)
+        self.instructions_edit.setPlaceholderText("Instructions")
+        self.layout_box.addWidget(self.instructions_edit)
+        self.layout_box.addWidget(self.advanced_toggle, 0, Qt.AlignmentFlag.AlignLeft)
+        self.layout_box.addWidget(self.advanced)
 
         self._show_draft()
         self.advanced_toggle.toggled.connect(self.toggle_advanced)
         self.toggle_advanced(False)
-        self.api_key_edit.textChanged.connect(self.update_key)
-        self.update_key()
-        self.input_list.itemChanged.connect(self.changed.emit)
-        self.input_combo.currentIndexChanged.connect(self.changed.emit)
-        self.output_combo.currentIndexChanged.connect(self.changed.emit)
+        self.api_key_edit.textChanged.connect(self.changed.emit)
         self.instructions_edit.textChanged.connect(self.changed.emit)
         self.system_edit.textChanged.connect(self.changed.emit)
+
+    def update_inputs(self):
+        names = self.selected_inputs()
+        full = ", ".join(names)
+        summary = full if len(full) <= 21 else f"{len(names)} fields"
+        if len(names) == 1:
+            summary = full if len(full) <= 21 else full[:20] + "…"
+        self.multiple.setText((summary or "Choose fields").replace("&", "&&"))
+        self.multiple.setToolTip(full)
+        self.changed.emit()
 
     def toggle_advanced(self, expanded):
         self.advanced.setVisible(expanded)
         self.advanced_toggle.setArrowType(
             Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow
         )
-        self.changed.emit()
-
-    def update_key(self):
-        ready = bool(self.api_key_edit.text().strip())
-        self.api_key_edit.setStyleSheet("" if ready else API_KEY_HIGHLIGHT_STYLE)
-        if not ready:
-            self.advanced_toggle.setChecked(True)
         self.changed.emit()
 
     def set_mode(self, mode):
@@ -506,8 +566,10 @@ class GptPanel(QWidget):
 
     def _show_draft(self):
         text = self._mode == "text"
-        self.form.setRowVisible(self.input_list, text)
-        self.form.setRowVisible(self.input_combo, not text)
+        self.input_label.setText("Input Fields" if text else "Input Field")
+        self.input_label.setBuddy(self.multiple if text else self.input_combo)
+        self.multiple.setVisible(text)
+        self.input_combo.setVisible(not text)
         self.options.setRowVisible(self.image_model_edit, not text)
         for widget in (
             self.model_edit,
@@ -521,29 +583,22 @@ class GptPanel(QWidget):
         self.instructions_edit.setPlainText(instructions)
 
     def selected_inputs(self):
-        return [
-            item.text()
-            for item in (
-                self.input_list.item(i) for i in range(self.input_list.count())
-            )
-            if item.checkState() == Qt.CheckState.Checked
-        ]
+        return [action.data() for action in self.input_actions if action.isChecked()]
 
-    def notice(self):
+    def validate(self):
         if not self.api_key_edit.text().strip():
-            raise ValueError(HELP_TEXT_NEEDS_KEY)
-        output = self.output_combo.currentText()
+            raise ValueError("Enter your OpenAI API key in Advanced.")
         if self._mode == "text" and not self.selected_inputs():
             raise ValueError("Choose at least one input field.")
+        output = self.output_combo.currentText()
         if not output:
             raise ValueError("Choose an output field.")
         if self._mode == "image" and self.input_combo.currentText() == output:
-            raise ValueError("Choose different input and output fields for images.")
+            raise ValueError("Choose a different output field.")
         if not self.instructions_edit.toPlainText().strip():
-            raise ValueError("Enter instructions for generation.")
+            raise ValueError("Enter instructions.")
         if self._mode == "text" and not self.system_edit.toPlainText().strip():
             raise ValueError("Enter a system prompt in Advanced.")
-        return f"Replaces the contents of “{output}” on every selected note."
 
     def settings(self):
         updates = {
@@ -573,25 +628,10 @@ class ProcessCardsDialog(QDialog):
     def __init__(self, parent, names, count, cfg):
         super().__init__(parent)
         self.setWindowTitle("Process cards")
-        self.setMinimumWidth(504)
+        self.setMinimumWidth(460)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(22, 20, 22, 18)
         layout.setSpacing(14)
-
-        header = QHBoxLayout()
-        title = QLabel("Process cards")
-        font = title.font()
-        font.setPointSizeF(max(16, font.pointSizeF() + 5))
-        font.setBold(True)
-        title.setFont(font)
-        header.addWidget(title)
-        header.addStretch()
-        selection = QLabel(
-            "1 note selected" if count == 1 else f"{count:,} notes selected"
-        )
-        selection.setForegroundRole(QPalette.ColorRole.PlaceholderText)
-        header.addWidget(selection)
-        layout.addLayout(header)
 
         selector = QHBoxLayout()
         selector.setSpacing(6)
@@ -610,29 +650,22 @@ class ProcessCardsDialog(QDialog):
             self.modes[mode] = button
             selector.addWidget(button, 1)
         layout.addLayout(selector)
-        self.provider = QLabel()
-        self.provider.setForegroundRole(QPalette.ColorRole.PlaceholderText)
-        layout.addWidget(self.provider)
 
         self.gpt = GptPanel(names, cfg)
-        self.audio = PhononPanel(names, cfg.get("phonon") or {})
+        self.audio = FieldMapping(names, cfg.get("phonon") or {"output_field": "Audio"})
         layout.addWidget(self.gpt)
         layout.addWidget(self.audio)
-        layout.addStretch()
-
-        line = QFrame()
-        line.setFixedHeight(1)
-        line.setStyleSheet("background: rgba(130, 130, 130, 0.30);")
-        layout.addWidget(line)
         self.notice = QLabel()
         self.notice.setWordWrap(True)
         self.notice.setTextFormat(Qt.TextFormat.PlainText)
-        self.notice.setMinimumHeight(2 * self.notice.fontMetrics().lineSpacing())
         layout.addWidget(self.notice)
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
         )
         self.generate = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        self.generate.setText(
+            "Process 1 note" if count == 1 else f"Process {count:,} notes"
+        )
         self.generate.setDefault(True)
         self.generate.setStyleSheet(
             "QPushButton:enabled { color: white; background: #2563cb; "
@@ -663,22 +696,27 @@ class ProcessCardsDialog(QDialog):
         self.gpt.setVisible(not audio)
         if not audio:
             self.gpt.set_mode(mode)
-        self.provider.setText(
-            "Phonon 31M  ·  Runs locally" if audio else "OpenAI  ·  Uses your API key"
-        )
-        self.generate.setText(f"Generate {mode}")
         self.refresh()
         self.adjustSize()
 
     def refresh(self):
         panel = self.audio if self.mode() == "audio" else self.gpt
+        was_hidden = self.notice.isHidden()
         try:
-            self.notice.setText(panel.notice())
+            panel.validate()
         except ValueError as exc:
             self.notice.setText(str(exc))
+            # The empty destination already has a “Choose a field” placeholder.
+            self.notice.setVisible(
+                bool(panel.output_combo.currentText())
+                or (panel is self.gpt and not self.gpt.api_key_edit.text().strip())
+            )
             self.generate.setEnabled(False)
         else:
+            self.notice.hide()
             self.generate.setEnabled(True)
+        if self.notice.isHidden() != was_hidden:
+            self.adjustSize()
 
 
 def process_cards(

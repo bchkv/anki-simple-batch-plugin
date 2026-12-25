@@ -84,7 +84,7 @@ class AnkiTests(unittest.TestCase):
         self.assertEqual(dialog.mode(), "audio")
         self.assertEqual(set(dialog.modes), {"text", "image", "audio"})
         self.assertTrue(dialog.generate.isEnabled())
-        dialog.audio.example.setCurrentIndex(0)
+        dialog.audio.input_combo.setCurrentText("Example")
         settings = dialog.audio.settings()
         for mode in ("text", "image"):
             dialog.modes[mode].click()
@@ -103,12 +103,7 @@ class AnkiTests(unittest.TestCase):
         cfg = self.addon.config()
         cfg.update(
             last_mode="image",
-            phonon={
-                "term": "Front",
-                "audio": "Back",
-                "example": None,
-                "voices": ["Zoey"],
-            },
+            phonon={"input_field": "Front", "output_field": "Back"},
         )
         names = ["Front", "Back", "Term", "Audio", "Example"]
         dialog = self.addon.ProcessCardsDialog(None, names, 1, cfg)
@@ -117,36 +112,49 @@ class AnkiTests(unittest.TestCase):
         dialog.modes["audio"].click()
         self.assertEqual(
             dialog.audio.settings(),
-            self.addon.phonon.Settings("Front", "Back", None),
+            self.addon.phonon.Settings("Front", "Back"),
         )
         self.assertTrue(dialog.generate.isEnabled())
 
-    def test_old_voice_preferences_are_dropped_and_hidden(self):
+    def test_legacy_audio_preferences_migrate_to_just_two_fields(self):
         from aqt.qt import QCheckBox, QComboBox, QLabel
 
-        old = {"phonon": {"term": "Term", "audio": "Audio", "voices": ["Zoey"]}}
+        old = {
+            "phonon": {
+                "term": "Front",
+                "audio": "Back",
+                "example": "Example",
+                "voices": ["Zoey"],
+            }
+        }
         window = SimpleNamespace(addonManager=Mock())
         window.addonManager.getConfig.return_value = old
         with patch.object(self.addon, "mw", window):
             cfg = self.addon.config()
-            self.assertEqual(cfg["phonon"], {"term": "Term", "audio": "Audio"})
-            dialog = self.addon.ProcessCardsDialog(None, ["Term", "Audio"], 3, cfg)
-            self.assertTrue(dialog.generate.isEnabled())
-            self.assertEqual(dialog.audio.findChildren(QCheckBox), [])
-            self.assertEqual(len(dialog.audio.findChildren(QComboBox)), 3)
-            for label in dialog.findChildren(QLabel):
-                self.assertNotIn("voice", label.text().lower())
-            self.assertFalse(hasattr(dialog.audio.settings(), "voices"))
+        self.assertEqual(
+            cfg["phonon"], {"input_field": "Front", "output_field": "Back"}
+        )
+        names = ["Term", "Audio", "Example", "Front", "Back"]
+        dialog = self.addon.ProcessCardsDialog(None, names, 3, cfg)
+        self.assertEqual(
+            dialog.audio.settings(), self.addon.phonon.Settings("Front", "Back")
+        )
+        self.assertTrue(dialog.generate.isEnabled())
+        self.assertTrue(dialog.notice.isHidden())
+        self.assertEqual(dialog.audio.findChildren(QCheckBox), [])
+        self.assertEqual(len(dialog.audio.findChildren(QComboBox)), 2)
+        self.assertCountEqual(
+            [label.text() for label in dialog.audio.findChildren(QLabel)],
+            ["Input Field", "→", "Output Field"],
+        )
 
     def test_text_and_image_keep_separate_drafts_and_request_settings(self):
-        from aqt.qt import Qt
-
         names = ["Front", "Back", "Picture"]
         cfg = self.addon.config()
         cfg.update(last_mode="text", api_key="test-key")
         dialog = self.addon.ProcessCardsDialog(None, names, 2, cfg)
         gpt = dialog.gpt
-        gpt.input_list.item(1).setCheckState(Qt.CheckState.Checked)
+        gpt.input_actions[1].setChecked(True)
         gpt.output_combo.setCurrentText("Back")
         gpt.instructions_edit.setPlainText("Improve the definition.")
         gpt.model_edit.setText("test-chat")
@@ -187,11 +195,12 @@ class AnkiTests(unittest.TestCase):
             None, ["Front", "Back"], 1, self.addon.config()
         )
         self.assertFalse(dialog.generate.isEnabled())
-        dialog.audio.audio.setCurrentText("Front")
+        dialog.audio.output_combo.setCurrentText("Front")
         self.assertFalse(dialog.generate.isEnabled())
-        dialog.audio.audio.setCurrentText("Back")
+        dialog.audio.output_combo.setCurrentText("Back")
         self.assertTrue(dialog.generate.isEnabled())
-        self.assertIsNone(dialog.audio.settings().example)
+        dialog.audio.input_combo.setCurrentText("Back")
+        self.assertFalse(dialog.generate.isEnabled())
 
     def test_an_undo_restores_every_chunk(self):
         from anki.collection import Collection
@@ -213,7 +222,7 @@ class AnkiTests(unittest.TestCase):
                 result = ph.process_notes(
                     col,
                     ids[:-1],
-                    ph.Settings("Front", "Back", None),
+                    ph.Settings("Front", "Back"),
                     Mock(return_value=b"test recording"),
                     ph.Progress(),
                 )
