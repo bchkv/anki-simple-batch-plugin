@@ -12,6 +12,8 @@ In **Browse**, select cards or notes, right-click, and choose **Process cards…
 
 Install [uv](https://docs.astral.sh/uv/getting-started/installation/) once (`brew install uv` on macOS with Homebrew). The first run downloads [Phonon](https://huggingface.co/gradium/phonon-31m-en), which generates US English MP3s on your computer. No API key or per-clip fees.
 
+The progress dialog shows dependency setup, model loading, observed cache growth, and elapsed time before the first note finishes. Press **Esc** to cancel.
+
 To hear both the word and its example sentence, use two audio fields in your card template. Run **Term → Audio**, then **Example → Example Audio**. A single **Undo** reverses the last audio run.
 
 ## Text and images

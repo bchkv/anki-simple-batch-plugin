@@ -1,7 +1,15 @@
+import os
+import subprocess
+import sys
+import tempfile
 import unittest
 from concurrent.futures import CancelledError
-from unittest.mock import Mock, call
+from contextlib import contextmanager
+from textwrap import dedent
+from threading import Timer
+from unittest.mock import Mock, call, patch
 
+import phonon
 from phonon import VOICES, Progress, Settings, process_notes, speech_parts, voice_for
 
 
@@ -188,6 +196,91 @@ class PhononTests(unittest.TestCase):
         self.assertTrue(self.process(1).cancelled)
         self.speak.assert_not_called()
         self.col.update_notes.assert_not_called()
+
+
+class SpeechWorkerTests(unittest.TestCase):
+    @contextmanager
+    def fake_worker(self, code, progress):
+        popen = subprocess.Popen
+
+        def launch(cmd, **kwargs):
+            if cmd[0] != "fake-uv":
+                return popen(cmd, **kwargs)
+            return popen([sys.executable, "-u", "-c", dedent(code)], **kwargs)
+
+        with (
+            tempfile.TemporaryDirectory() as cache,
+            patch.dict(os.environ, {"HF_HUB_CACHE": cache}),
+            patch.object(phonon, "IDLE_TIMEOUT", 0.65),
+            patch.object(phonon, "ACTIVITY_INTERVAL", 0),
+            patch.object(phonon.subprocess, "Popen", side_effect=launch),
+            phonon.speech_worker("fake-uv", progress) as speak,
+        ):
+            yield speak
+
+    def test_setup_and_model_activity_extend_wait_and_report_real_phases(self):
+        progress = Progress()
+        code = """
+            import os
+            from pathlib import Path
+            import sys
+            import time
+
+            sys.stdin.readline()
+            for _ in range(7):
+                print("dependency setup diagnostic", file=sys.stderr, flush=True)
+                time.sleep(0.13)
+            print('{"status":"model"}', flush=True)
+            blobs = Path(os.environ["HF_HUB_CACHE"]) / "models--gradium--phonon-31m-en" / "blobs"
+            blobs.mkdir(parents=True)
+            with (blobs / "model.incomplete").open("wb") as file:
+                for _ in range(7):
+                    file.write(b"x" * 65536)
+                    file.flush()
+                    time.sleep(0.13)
+            print('{"status":"speech"}', flush=True)
+            print('{"audio":"YXVkaW8="}', flush=True)
+            sys.stdin.read()
+        """
+        with (
+            patch.object(progress, "observed", wraps=progress.observed) as observed,
+            patch.object(progress, "phase_changed", wraps=progress.phase_changed) as phase,
+            self.fake_worker(code, progress) as speak,
+        ):
+            self.assertEqual(speak("Harper", ["Test."]), b"audio")
+        self.assertEqual(phase.call_args_list, [call("setup"), call("model"), call("speech")])
+        messages = [entry.args[0] for entry in observed.call_args_list]
+        self.assertIn("Dependency setup reported activity.", messages)
+        self.assertTrue(any("cache grew by" in detail for detail in messages))
+
+    def test_silent_stage_times_out_with_its_name(self):
+        progress = Progress()
+        code = """
+            import sys
+            import time
+            sys.stdin.readline()
+            print('{"status":"model"}', flush=True)
+            time.sleep(10)
+        """
+        with self.fake_worker(code, progress) as speak:
+            with self.assertRaisesRegex(RuntimeError, "Loading the Phonon model timed out"):
+                speak("Harper", ["Test."])
+
+    def test_cancel_during_setup_unblocks_worker(self):
+        progress = Progress()
+        code = """
+            import time
+            time.sleep(10)
+        """
+        with self.fake_worker(code, progress) as speak:
+            timer = Timer(0.05, progress.cancelled.set)
+            timer.start()
+            try:
+                with self.assertRaises(CancelledError):
+                    speak("Harper", ["Test."])
+            finally:
+                timer.cancel()
+                timer.join()
 
 
 if __name__ == "__main__":

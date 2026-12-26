@@ -63,9 +63,11 @@ def main() -> None:
             try:
                 request = json.loads(line.decode("utf-8"))
                 if tts is None:
+                    print('{"status":"model"}', file=replies, flush=True)
                     tts = ptts.TTS(lang="en", device="cpu")
                 if tts.sample_rate != RATE:
                     raise RuntimeError(f"Unexpected sample rate: {tts.sample_rate}")
+                print('{"status":"speech"}', file=replies, flush=True)
                 mp3 = synthesize(tts, request["voice"], request["parts"])
                 response = {"audio": base64.b64encode(mp3).decode("ascii")}
             except (ValueError, KeyError, TypeError, RuntimeError, OSError) as exc:

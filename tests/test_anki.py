@@ -25,6 +25,40 @@ class AnkiTests(unittest.TestCase):
         sys.modules[spec.name] = cls.addon
         spec.loader.exec_module(cls.addon)
 
+    def test_audio_progress_distinguishes_startup_download_and_note_counts(self):
+        from aqt.progress import ProgressUpdate
+
+        audio_ui = sys.modules[self.addon.run_phonon.__module__]
+        progress = self.addon.phonon.Progress(started=100)
+        activity = self.addon.phonon.WorkerActivity
+        with patch.object(audio_ui, "monotonic", return_value=125.0):
+            progress.activity = activity("setup", last_seen=100)
+            update = ProgressUpdate()
+            audio_ui.update_audio_progress(progress, 10, update)
+            self.assertEqual((update.max, update.value), (0, 0))
+            self.assertIn("Setting up Python dependencies", update.label)
+            self.assertIn("0:25 elapsed", update.label)
+            self.assertIn("No new activity observed for 25s", update.label)
+
+            progress.activity = activity(
+                "model", "Model and voice cache grew by 3.00 MiB.", last_seen=124,
+            )
+            audio_ui.update_audio_progress(progress, 10, update)
+            self.assertEqual((update.max, update.value), (0, 0))
+            self.assertIn("Loading the Phonon model", update.label)
+            self.assertIn("3.00 MiB", update.label)
+
+            progress.activity = activity("speech", last_seen=125)
+            progress.done = 2
+            audio_ui.update_audio_progress(progress, 10, update)
+            self.assertEqual((update.max, update.value), (10, 2))
+            self.assertIn("Generating audio (2/10)", update.label)
+
+            update = ProgressUpdate(user_wants_abort=True)
+            audio_ui.update_audio_progress(progress, 10, update)
+            self.assertTrue(progress.cancelled.is_set())
+            self.assertEqual(update.label, "Cancelling Phonon…")
+
     def test_retired_audio_config_cannot_reach_openai(self):
         old = {"output_mode": "tts", "output_field": "Audio", "tts_voice": "alloy"}
         window = SimpleNamespace(addonManager=Mock())

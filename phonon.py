@@ -19,6 +19,14 @@ from threading import Event
 
 VOICES = ("Harper", "Marlowe", "Zoey", "Hadley", "Brooklyn", "Everly")
 SOUND = re.compile(r"\[sound:[^\]]+\]", re.IGNORECASE)
+PHASE_LABELS = {
+    "queued": "Waiting to start Phonon",
+    "setup": "Setting up Python dependencies",
+    "model": "Loading the Phonon model",
+    "speech": "Generating audio",
+}
+IDLE_TIMEOUT = 300
+ACTIVITY_INTERVAL = 1
 
 
 @dataclass(frozen=True)
@@ -33,10 +41,25 @@ class Settings:
             raise ValueError("Choose a different output field.")
 
 
+@dataclass(frozen=True)
+class WorkerActivity:
+    phase: str = "queued"
+    detail: str = ""
+    last_seen: float = field(default_factory=time.monotonic)
+
+
 @dataclass
 class Progress:
     cancelled: Event = field(default_factory=Event)
     done: int = 0
+    started: float = field(default_factory=time.monotonic)
+    activity: WorkerActivity = field(default_factory=WorkerActivity)
+
+    def phase_changed(self, phase: str) -> None:
+        self.activity = WorkerActivity(phase)
+
+    def observed(self, detail: str) -> None:
+        self.activity = WorkerActivity(self.activity.phase, detail)
 
 
 @dataclass
@@ -159,6 +182,29 @@ def find_uv() -> str | None:
     )
 
 
+def _phonon_model_cache(env) -> Path:
+    # Use the same cache resolution as the pinned ptts runtime.
+    hub_cache = env.get("HF_HUB_CACHE") or env.get("HUGGINGFACE_HUB_CACHE")
+    if hub_cache:
+        return Path(hub_cache)
+    hf_home = env.get("HF_HOME")
+    if hf_home:
+        return Path(hf_home) / "hub"
+    cache_home = env.get("XDG_CACHE_HOME") or Path.home() / ".cache"
+    return Path(cache_home) / "huggingface" / "hub"
+
+
+def _model_cache_bytes(cache: Path) -> int:
+    total = 0
+    for repo in ("models--gradium--phonon-31m-en", "models--gradium--phonon-voices"):
+        with suppress(OSError):
+            for blob in (cache / repo / "blobs").iterdir():
+                with suppress(OSError):
+                    if blob.is_file():
+                        total += blob.stat().st_size
+    return total
+
+
 @contextmanager
 def speech_worker(uv: str, progress: Progress):
     """Keep the model loaded in a separate Python environment for the entire run."""
@@ -166,7 +212,7 @@ def speech_worker(uv: str, progress: Progress):
     cmd = [
         uv,
         "run",
-        "--quiet",
+        "--no-progress",
         "--no-project",
         "--python",
         "3.12",
@@ -176,6 +222,13 @@ def speech_worker(uv: str, progress: Progress):
     env = os.environ.copy()
     for key in ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV"):
         env.pop(key, None)
+
+    model_cache = _phonon_model_cache(env)
+    cache_bytes = _model_cache_bytes(model_cache)
+    cache_growth = 0
+    log_bytes = 0
+    next_sample = time.monotonic()
+    progress.phase_changed("setup")
 
     with tempfile.TemporaryFile() as log, ThreadPoolExecutor(1) as reader:
         proc = subprocess.Popen(
@@ -196,30 +249,67 @@ def speech_worker(uv: str, progress: Progress):
             proc.stdin.flush()
             return proc.stdout.readline()
 
+        def observe_worker(now):
+            nonlocal next_sample, log_bytes, cache_bytes, cache_growth
+            if now < next_sample:
+                return
+            next_sample = now + ACTIVITY_INTERVAL
+            if progress.activity.phase == "setup":
+                size = os.fstat(log.fileno()).st_size
+                if size > log_bytes:
+                    progress.observed("Dependency setup reported activity.")
+                    log_bytes = size
+                return
+
+            size = _model_cache_bytes(model_cache)
+            if size > cache_bytes:
+                cache_growth += size - cache_bytes
+                amount = (
+                    f"{cache_growth / 1024**2:.2f} MiB"
+                    if cache_growth >= 1024**2
+                    else f"{cache_growth / 1024:.1f} KiB"
+                )
+                progress.observed(f"Model and voice cache grew by {amount}.")
+            cache_bytes = size
+
         def speak(voice, parts):
             nonlocal reply
             request = json.dumps({"voice": voice, "parts": parts}).encode() + b"\n"
             reply = reader.submit(exchange, request)
-            deadline = time.monotonic() + 300
-            while not wait([reply], timeout=0.2).done:
+            while True:
                 if progress.cancelled.is_set():
                     raise CancelledError
-                if time.monotonic() >= deadline:
-                    raise RuntimeError("Phonon did not respond within five minutes.")
-            try:
-                line = reply.result()
-            except BrokenPipeError:
-                line = b""
-            if not line:
-                log.seek(max(0, log.seek(0, os.SEEK_END) - 1200))
-                detail = log.read().decode(errors="replace").strip()
-                raise RuntimeError(f"Phonon exited unexpectedly. {detail}")
-            try:
-                response = json.loads(line)
-            except json.JSONDecodeError as exc:
-                raise RuntimeError("Invalid response from the Phonon worker.") from exc
+                if not wait([reply], timeout=0.2).done:
+                    now = time.monotonic()
+                    observe_worker(now)
+                    activity = progress.activity
+                    if now - activity.last_seen >= IDLE_TIMEOUT:
+                        raise RuntimeError(
+                            f"{PHASE_LABELS[activity.phase]} timed out after "
+                            f"{IDLE_TIMEOUT:g} seconds without observed activity."
+                        )
+                    continue
+                try:
+                    line = reply.result()
+                except BrokenPipeError:
+                    line = b""
+                if not line:
+                    phase = PHASE_LABELS[progress.activity.phase]
+                    raise RuntimeError(f"{phase} stopped before Phonon returned audio.")
+                try:
+                    response = json.loads(line)
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise RuntimeError("Invalid response from the Phonon worker.") from exc
+                if not isinstance(response, dict):
+                    raise RuntimeError("Invalid response from the Phonon worker.")
+                phase = response.get("status")
+                if phase not in ("model", "speech"):
+                    break
+                progress.phase_changed(phase)
+                reply = reader.submit(proc.stdout.readline)
             if "fatal" in response:
-                raise RuntimeError(response["fatal"])
+                phase = PHASE_LABELS[progress.activity.phase]
+                raise RuntimeError(f"{phase} failed. {response['fatal']}")
             if "error" in response:
                 raise ValueError(response["error"])
             if not response.get("audio"):
