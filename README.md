@@ -18,9 +18,9 @@ To hear both the word and its example sentence, use two audio fields in your car
 
 ## Text and images
 
-Enter your [OpenAI API key](https://platform.openai.com/api-keys) under **Advanced**. OpenAI bills for usage.
+Enter your [OpenAI API key](https://platform.openai.com/api-keys) under **Settings**. OpenAI bills for usage.
 
-- **Text** can draw on multiple fields or rewrite one in place. Enable **Batch text requests** to process up to 20 notes per request.
+- **Text** can draw on multiple fields or rewrite one in place. It defaults to GPT-6.2 Sol with low reasoning effort. Enable **Batch text requests** to process up to 20 notes per request.
 - **Image** creates an illustration from the text in one field and places it in another.
 
 <img src="media/text-example.png" width="48%" alt="Writing an example sentence from a term and definition" /> <img src="media/image-example.png" width="48%" alt="Illustrating a term" />

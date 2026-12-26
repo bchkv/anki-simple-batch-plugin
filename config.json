@@ -6,6 +6,6 @@
   "output_mode": "text",
   "batch_text_requests": false,
   "instructions": "Write appropriate content for the output field.",
-  "model": "gpt-5.4-mini",
+  "model": "gpt-6.2-sol",
   "image_model": "gpt-image-2"
 }

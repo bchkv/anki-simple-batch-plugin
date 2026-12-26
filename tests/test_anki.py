@@ -150,6 +150,46 @@ class AnkiTests(unittest.TestCase):
         )
         self.assertTrue(dialog.generate.isEnabled())
 
+    def test_settings_panel_and_default_chat_model(self):
+        manager = Mock()
+        window = SimpleNamespace(addonManager=manager)
+        with patch.object(self.addon, "mw", window):
+            for value, expected in (
+                ("", "gpt-6.2-sol"),
+                ("gpt-4o-mini", "gpt-6.2-sol"),
+                ("gpt-5.4-mini", "gpt-5.4-mini"),
+            ):
+                with self.subTest(model=value):
+                    manager.getConfig.return_value = {"model": value}
+                    self.assertEqual(self.addon.config()["model"], expected)
+
+        cfg = self.addon.config()
+        cfg["last_mode"] = "text"
+        dialog = self.addon.ProcessCardsDialog(None, ["Front", "Back"], 1, cfg)
+        self.assertEqual(dialog.gpt.advanced_toggle.text(), "Settings")
+        self.assertEqual(dialog.gpt.model_edit.text(), "gpt-6.2-sol")
+        with self.assertRaisesRegex(ValueError, "OpenAI API key in Settings"):
+            dialog.gpt.validate()
+
+    def test_single_and_batched_requests_use_low_reasoning(self):
+        cfg = {**self.addon.config(), "reasoning_effort": "high"}
+        response = {"choices": [{"message": {"content": "result"}}]}
+        with patch.object(self.addon, "openai_request", return_value=response) as request:
+            for batched in (False, True):
+                with self.subTest(batched=batched):
+                    self.assertEqual(
+                        self.addon.request_text("prompt", cfg, batched=batched), "result"
+                    )
+                    _, endpoint, body = request.call_args.args
+                    self.assertEqual(endpoint, "chat/completions")
+                    self.assertEqual(body["model"], "gpt-6.2-sol")
+                    self.assertEqual(body["reasoning_effort"], "low")
+                    self.assertEqual("response_format" in body, batched)
+
+            cfg["model"] = "gpt-4.1"
+            self.assertEqual(self.addon.request_text("prompt", cfg), "result")
+            self.assertNotIn("reasoning_effort", request.call_args.args[2])
+
     def test_legacy_audio_preferences_migrate_to_just_two_fields(self):
         from aqt.qt import QCheckBox, QComboBox, QLabel
 

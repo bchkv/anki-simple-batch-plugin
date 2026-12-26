@@ -76,7 +76,7 @@ DEFAULTS = {
     "output_mode": "text",
     "batch_text_requests": False,
     "instructions": "Write appropriate content for the output field.",
-    "model": "gpt-5.4-mini",
+    "model": "gpt-6.2-sol",
     "image_model": "gpt-image-2",
     "system_prompt": DEFAULT_SYSTEM_PROMPT,
 }
@@ -94,9 +94,8 @@ def config() -> dict:
                 stored["prompt_template"]
             )
         if stored.get("model") == "gpt-4o-mini":
-            cfg["model"] = "gpt-5.4-mini"
+            cfg["model"] = DEFAULTS["model"]
         cfg["system_prompt"] = system_prompt_from_config(cfg)
-        cfg.setdefault("model", "gpt-5.4-mini")
         cfg.pop("tts_voice", None)
         # Only the two mapped fields survive upgrades from the old audio panel.
         audio = cfg.get("phonon")
@@ -112,6 +111,7 @@ def config() -> dict:
             cfg["output_field"] = ""
     if not isinstance(cfg["input_fields"], list) or not cfg["input_fields"]:
         cfg["input_fields"] = [cfg["input_field"]]
+    cfg["model"] = (cfg.get("model") or "").strip() or DEFAULTS["model"]
     return cfg
 
 
@@ -239,13 +239,16 @@ def request_text(prompt: str, cfg: dict, *, batched: bool = False) -> str:
     system_prompt = system_prompt_from_config(cfg)
     if batched:
         system_prompt = f"{system_prompt}\n\n{BATCH_SYSTEM_PROMPT}"
+    model = cfg["model"]
     body = {
-        "model": cfg["model"],
+        "model": model,
         "messages": [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": prompt},
         ],
     }
+    if not model.removeprefix("ft:").startswith(("gpt-3.5-", "gpt-4", "chatgpt-4o")):
+        body["reasoning_effort"] = "low"
     if batched:
         body["response_format"] = {"type": "json_object"}
     payload = openai_request(cfg, "chat/completions", body)
@@ -510,7 +513,7 @@ class GptPanel(FieldMapping):
         )
 
         self.advanced_toggle = QToolButton()
-        self.advanced_toggle.setText("Advanced")
+        self.advanced_toggle.setText("Settings")
         self.advanced_toggle.setCheckable(True)
         self.advanced_toggle.setAutoRaise(True)
         self.advanced_toggle.setToolButtonStyle(
@@ -587,7 +590,7 @@ class GptPanel(FieldMapping):
 
     def validate(self):
         if not self.api_key_edit.text().strip():
-            raise ValueError("Enter your OpenAI API key in Advanced.")
+            raise ValueError("Enter your OpenAI API key in Settings.")
         if self._mode == "text" and not self.selected_inputs():
             raise ValueError("Choose at least one input field.")
         output = self.output_combo.currentText()
@@ -598,7 +601,7 @@ class GptPanel(FieldMapping):
         if not self.instructions_edit.toPlainText().strip():
             raise ValueError("Enter instructions.")
         if self._mode == "text" and not self.system_edit.toPlainText().strip():
-            raise ValueError("Enter a system prompt in Advanced.")
+            raise ValueError("Enter a system prompt in Settings.")
 
     def settings(self):
         updates = {
