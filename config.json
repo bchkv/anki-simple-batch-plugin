@@ -5,6 +5,7 @@
   "output_field": "Back",
   "output_mode": "text",
   "batch_text_requests": false,
+  "processed_tag": "",
   "instructions": "Write appropriate content for the output field.",
   "model": "gpt-6.2-sol",
   "image_model": "gpt-image-2"

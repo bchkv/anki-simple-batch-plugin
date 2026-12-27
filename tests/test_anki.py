@@ -1,11 +1,15 @@
 """Optional regression tests with Anki and PyQt6, without network or speech."""
 
 import importlib.util
+import io
+import json
 import os
 import sys
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
+from threading import Barrier, Event, get_ident
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -16,8 +20,10 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 class AnkiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        from anki.lang import set_lang
         from aqt.qt import QApplication
 
+        set_lang("en")
         cls.app = QApplication.instance() or QApplication([])
         path = Path(__file__).resolve().parents[1] / "__init__.py"
         spec = importlib.util.spec_from_file_location("cards_gpt_simple", path)
@@ -97,6 +103,7 @@ class AnkiTests(unittest.TestCase):
             action = menu.actions()[0]
             dialog = dialog_class.return_value
             dialog.mode.return_value = "audio"
+            dialog.tag_edit.text.return_value = "processed"
             dialog.exec.side_effect = [0, 1]
             action.trigger()
             run.assert_not_called()
@@ -108,7 +115,7 @@ class AnkiTests(unittest.TestCase):
                 browser,
                 [17, 26],
                 dialog.audio.settings.return_value,
-                self.addon.save_config,
+                "processed",
             )
             request.assert_not_called()
 
@@ -264,6 +271,185 @@ class AnkiTests(unittest.TestCase):
         dialog.modes["image"].click()
         self.assertEqual(gpt.settings(), image)
 
+    def test_close_reopen_preserves_prompts_mappings_and_tag_without_processing(self):
+        stored = {"api_key": "test-key", "last_mode": "text"}
+        manager = Mock()
+        manager.getConfig.side_effect = lambda name: dict(stored)
+        manager.writeConfig.side_effect = lambda name, data: stored.update(data)
+
+        def reopen(names=("Front", "Back", "Picture", "Audio")):
+            return self.addon.ProcessCardsDialog(None, names, 2, self.addon.config())
+
+        with patch.object(self.addon, "mw", SimpleNamespace(addonManager=manager)):
+            dialog = reopen()
+            dialog.show()
+            dialog.tag_edit.setText("two tags")
+            self.assertFalse(dialog.generate.isEnabled())
+            dialog.tag_edit.setText("Cards::Done")
+            self.assertTrue(dialog.generate.isEnabled())
+            dialog.gpt.system_edit.setPlainText("Return only HTML.")
+            dialog.gpt.instructions_edit.setPlainText("Write an example.\nUse bold.")
+            dialog.gpt.input_actions[1].setChecked(True)
+            dialog.gpt.batch_checkbox.setChecked(True)
+            dialog.gpt.model_edit.setText("test-chat")
+            text = dialog.gpt.settings()
+            dialog.modes["image"].click()
+            dialog.gpt.output_combo.setCurrentText("Picture")
+            dialog.gpt.instructions_edit.setPlainText("Draw a sketch.")
+            image = dialog.gpt.settings()
+            dialog.modes["audio"].click()
+            dialog.audio.input_combo.setCurrentText("Back")
+            audio = dialog.audio.settings()
+            dialog.close()
+            manager.writeConfig.assert_called_once()
+
+            dialog = reopen()
+            self.assertEqual(dialog.tag_edit.text(), "Cards::Done")
+            self.assertEqual(dialog.mode(), "audio")
+            self.assertEqual(dialog.audio.settings(), audio)
+            dialog.modes["image"].click()
+            self.assertEqual(dialog.gpt.settings(), image)
+            dialog.modes["text"].click()
+            self.assertEqual(dialog.gpt.settings(), text)
+            dialog.tag_edit.clear()
+            dialog.accept()
+            dialog = reopen(("Term", "Definition"))
+            self.assertEqual(dialog.mode(), "text")
+            self.assertFalse(dialog.tag_edit.text())
+            dialog.gpt.instructions_edit.setPlainText("New draft")
+            dialog.reject()
+            dialog = reopen()
+            self.assertEqual(dialog.gpt.settings(), {**text, "instructions": "New draft"})
+            dialog.modes["image"].click()
+            self.assertEqual(dialog.gpt.settings(), image)
+
+    def test_concurrent_batches_map_reordered_rows_and_keep_anki_on_one_thread(self):
+        owner = get_ident()
+        accesses, written = set(), {}
+        first_wave = Barrier(30, timeout=5)
+        later_finished = Event()
+
+        def read(nid):
+            accesses.add(get_ident())
+            return {"Front": str(nid), "Back": ""}
+
+        def write(note):
+            accesses.add(get_ident())
+            written[note["Front"]] = note["Back"]
+            later_finished.set()
+
+        def request(prompt, cfg, *, batched, cancelled):
+            rows = json.loads(prompt.splitlines()[-1])["rows"]
+            first = int(rows[0][1])
+            if first < 600:
+                first_wave.wait()
+            if first == 0:
+                self.assertTrue(later_finished.wait(timeout=5))
+            return json.dumps({key: f"result {value}" for key, value in reversed(rows)})
+
+        col = SimpleNamespace(get_note=read, update_note=write)
+        cfg = {**self.addon.config(), "batch_text_requests": True}
+        with patch.object(self.addon, "request_text", new=request):
+            result = self.addon.process_cards(col, list(range(620)), cfg)
+        self.assertEqual(self.addon.TEXT_WORKERS, 30)
+        self.assertEqual(accesses, {owner})
+        self.assertEqual(result, (620, 0, False))
+        self.assertEqual(written, {str(i): f"result {i}" for i in range(620)})
+
+    def test_only_successful_rows_are_tagged_and_existing_tags_survive(self):
+        from anki.collection import Collection
+
+        cfg = {**self.addon.config(), "batch_text_requests": True, "processed_tag": "GPT::Done"}
+        with tempfile.TemporaryDirectory() as folder:
+            original = os.getcwd()
+            col = Collection(str(Path(folder) / "collection.anki2"))
+            try:
+                ids = []
+                for term in ("one", "", "two", "three", "four"):
+                    note = col.new_note(col.models.by_name("Basic"))
+                    note["Front"] = term
+                    note["Back"] = "previous"
+                    note.add_tag("original")
+                    col.add_note(note, 1)
+                    ids.append(note.id)
+                reply = '{"3":null,"1":"success","2":" "}'
+                with patch.object(self.addon, "request_text", return_value=reply):
+                    for _ in range(2):
+                        self.assertEqual(self.addon.process_cards(col, ids, cfg), (1, 4, False))
+                self.assertEqual(col.get_note(ids[0])["Back"], "success")
+                self.assertCountEqual(col.get_note(ids[0]).tags, ["original", "GPT::Done"])
+                for nid in ids[1:]:
+                    self.assertEqual(col.get_note(nid)["Back"], "previous")
+                    self.assertEqual(col.get_note(nid).tags, ["original"])
+            finally:
+                col.close()
+                os.chdir(original)
+
+    def test_cancel_stops_scheduling_and_discards_late_single_results(self):
+        cancelled = Event()
+        col = Mock()
+        col.get_note.return_value = {"Front": "term", "Back": ""}
+
+        def request(prompt, cfg, **kwargs):
+            cancelled.set()
+            return "late"
+
+        with (
+            patch.object(self.addon, "progress_cancelled", new=cancelled.is_set),
+            patch.object(self.addon, "request_text", new=request),
+        ):
+            result = self.addon.process_cards(col, list(range(200)), self.addon.config())
+        self.assertEqual(result, (0, 0, True))
+        self.assertLessEqual(col.get_note.call_count, 30)
+        col.update_note.assert_not_called()
+
+    def test_tagging_in_image_mode_skips_errors_and_is_optional(self):
+        class Note(dict):
+            def __init__(self):
+                super().__init__(Front="a term", Back="")
+                self.add_tag = Mock()
+
+        col = Mock()
+        notes = [Note() for _ in range(3)]
+        col.get_note.side_effect = notes
+        cfg = {**self.addon.config(), "output_mode": "image", "processed_tag": "drawn"}
+        with patch.object(
+            self.addon, "generate_image", side_effect=["image", RuntimeError(), "image"]
+        ):
+            self.assertEqual(self.addon.process_cards(col, [1, 2], cfg), (1, 1, False))
+            cfg["processed_tag"] = ""
+            self.assertEqual(self.addon.process_cards(col, [3], cfg), (1, 0, False))
+        notes[0].add_tag.assert_called_once_with("drawn")
+        notes[1].add_tag.assert_not_called()
+        notes[2].add_tag.assert_not_called()
+        self.assertEqual(col.update_note.call_count, 2)
+
+    def test_transient_rate_limit_retries_but_quota_error_does_not(self):
+        def error(code):
+            return urllib.error.HTTPError(
+                "https://example.com", 429, "Too many requests", {"Retry-After": "5"},
+                io.BytesIO(json.dumps({"error": {"code": code}}).encode()),
+            )
+
+        response = Mock()
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        response.read.return_value = b'{"ok":true}'
+        cancelled = Mock()
+        cancelled.is_set.return_value = cancelled.wait.return_value = False
+        with patch("urllib.request.urlopen", side_effect=[
+            error("rate_limit_exceeded"), response, error("insufficient_quota")
+        ]) as urlopen:
+            cfg = self.addon.config()
+            self.assertEqual(
+                self.addon.openai_request(cfg, "test", {}, cancelled=cancelled), {"ok": True}
+            )
+            with self.assertRaisesRegex(RuntimeError, "insufficient_quota"):
+                self.addon.openai_request(cfg, "test", {}, cancelled=cancelled)
+            self.assertEqual(urlopen.call_count, 3)
+            cancelled.wait.assert_called_once()
+            self.assertGreaterEqual(cancelled.wait.call_args.args[0], 5)
+
     def test_dialog_requires_a_distinct_destination(self):
         dialog = self.addon.ProcessCardsDialog(
             None, ["Front", "Back"], 1, self.addon.config()
@@ -299,14 +485,18 @@ class AnkiTests(unittest.TestCase):
                     ph.Settings("Front", "Back"),
                     Mock(return_value=b"test recording"),
                     ph.Progress(),
+                    processed_tag="voiced",
                 )
                 self.assertEqual(result.updated, 51)
+                self.assertTrue(all("voiced" in col.get_note(nid).tags for nid in ids[:-1]))
+                self.assertFalse(col.get_note(ids[-1]).tags)
                 self.assertTrue(
                     col.get_note(ids[0])["Back"].startswith("[sound:phonon-")
                 )
                 self.assertEqual(col.get_note(ids[-1])["Back"], "[sound:previous.mp3]")
                 col.undo()
                 for nid in ids:
+                    self.assertFalse(col.get_note(nid).tags)
                     self.assertEqual(col.get_note(nid)["Back"], "[sound:previous.mp3]")
             finally:
                 col.close()

@@ -1,6 +1,5 @@
 """Audio settings and background generation for Process cards."""
 
-from dataclasses import asdict
 from time import monotonic
 
 from anki.collection import OpChanges
@@ -36,7 +35,7 @@ def update_audio_progress(progress: Progress, total: int, update) -> None:
     update.label = "\n".join(lines)
 
 
-def run_phonon(browser, note_ids, settings: Settings, save_config):
+def run_phonon(browser, note_ids, settings: Settings, processed_tag: str = ""):
     uv = find_uv()
     if not uv:
         showWarning(
@@ -46,7 +45,6 @@ def run_phonon(browser, note_ids, settings: Settings, save_config):
         )
         return
 
-    save_config({"last_mode": "audio", "phonon": asdict(settings)})
     progress = Progress()
     total = len(note_ids)
 
@@ -55,7 +53,7 @@ def run_phonon(browser, note_ids, settings: Settings, save_config):
 
     def generate(col):
         with speech_worker(uv, progress) as speak:
-            result = process_notes(col, note_ids, settings, speak, progress)
+            result = process_notes(col, note_ids, settings, speak, progress, processed_tag)
         if result.changes is None:
             result.changes = OpChanges()
         return result

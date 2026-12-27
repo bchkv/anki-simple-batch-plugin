@@ -1,11 +1,15 @@
 import base64
 import json
+import random
 import re
 import urllib.error
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from threading import Event
 from typing import Any
 
+from anki.errors import NotFoundError
 from anki.notes import Note
 from anki.utils import ids2str, strip_html
 from aqt import (
@@ -38,6 +42,7 @@ from .phonon_ui import run_phonon
 
 GPT_MODES = ("text", "image")
 TEXT_BATCH_SIZE = 20
+TEXT_WORKERS = 30
 
 MODE_PROGRESS_LABEL = {"text": "text", "image": "images"}
 
@@ -75,6 +80,7 @@ DEFAULTS = {
     "output_field": "Back",
     "output_mode": "text",
     "batch_text_requests": False,
+    "processed_tag": "",
     "instructions": "Write appropriate content for the output field.",
     "model": "gpt-6.2-sol",
     "image_model": "gpt-image-2",
@@ -195,7 +201,9 @@ def clean_model_output(text: str) -> str:
     return text.strip()
 
 
-def openai_request(cfg: dict, path: str, body: dict) -> dict:
+def openai_request(
+    cfg: dict, path: str, body: dict, *, cancelled: Event | None = None
+) -> dict:
     data = json.dumps(body).encode()
     req = urllib.request.Request(
         f"https://api.openai.com/v1/{path}",
@@ -206,15 +214,27 @@ def openai_request(cfg: dict, path: str, body: dict) -> dict:
         },
         method="POST",
     )
-    try:
-        with urllib.request.urlopen(req, timeout=180) as res:
-            raw = res.read()
-    except urllib.error.HTTPError as e:
-        detail = e.read().decode()
-        raise RuntimeError(f"API error ({e.code}): {detail}") from e
-    except urllib.error.URLError as e:
-        raise RuntimeError(f"Network error: {e}") from e
-    return json.loads(raw.decode())
+    for attempt in range(4):
+        if cancelled is not None and cancelled.is_set():
+            raise RuntimeError("Cancelled")
+        try:
+            with urllib.request.urlopen(req, timeout=180) as res:
+                return json.loads(res.read())
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode(errors="replace")
+            if (
+                cancelled is None
+                or attempt == 3
+                or exc.code != 429
+                or "rate_limit_exceeded" not in detail
+            ):
+                raise RuntimeError(f"API error ({exc.code}): {detail}") from exc
+            retry_after = exc.headers.get("Retry-After", "")
+            delay = max(2**attempt, int(retry_after) if retry_after.isdigit() else 0)
+            if cancelled.wait(delay + random.random()):
+                raise RuntimeError("Cancelled") from exc
+        except urllib.error.URLError as exc:
+            raise RuntimeError(f"Network error: {exc}") from exc
 
 
 def note_type_name(note: Note) -> str:
@@ -235,7 +255,9 @@ def write_media(file_name: str, data: bytes) -> str:
     return mw.col.media.write_data(file_name, data)
 
 
-def request_text(prompt: str, cfg: dict, *, batched: bool = False) -> str:
+def request_text(
+    prompt: str, cfg: dict, *, batched: bool = False, cancelled: Event | None = None
+) -> str:
     system_prompt = system_prompt_from_config(cfg)
     if batched:
         system_prompt = f"{system_prompt}\n\n{BATCH_SYSTEM_PROMPT}"
@@ -251,7 +273,7 @@ def request_text(prompt: str, cfg: dict, *, batched: bool = False) -> str:
         body["reasoning_effort"] = "low"
     if batched:
         body["response_format"] = {"type": "json_object"}
-    payload = openai_request(cfg, "chat/completions", body)
+    payload = openai_request(cfg, "chat/completions", body, cancelled=cancelled)
     return payload["choices"][0]["message"]["content"]
 
 
@@ -282,44 +304,111 @@ def unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return values
 
 
-def generate_text_batch(notes: list[Note], cfg: dict) -> list[tuple[Note, str]]:
+def generate_text_batch(
+    inputs: list[dict[str, str]], cfg: dict, cancelled: Event | None = None
+) -> dict[str, Any]:
+    """Network workers receive only the fields needed to build the prompt."""
     if gpt_output_mode(cfg) != "text":
         raise ValueError("Batch requests are available only for text.")
-    output_field = cfg["output_field"]
-    prepared = []
-    for note in notes:
-        if output_field not in note.keys():
-            continue
-        try:
-            inputs = read_text_inputs(note, cfg)
-        except (KeyError, ValueError):
-            continue
-        prepared.append((note, inputs))
+    if not inputs:
+        return {}
+    if len(inputs) == 1:
+        prompt = build_user_prompt(inputs[0], cfg)
+        return {"1": request_text(prompt, cfg, cancelled=cancelled)}
 
-    if not prepared:
-        return []
-    if len(prepared) == 1:
-        note, inputs = prepared[0]
-        result = request_text(build_user_prompt(inputs, cfg), cfg)
-        return [(note, text_output(note, inputs, output_field, result))]
-
-    prompt = build_batch_prompt([inputs for _, inputs in prepared], cfg)
-    response = request_text(prompt, cfg, batched=True)
+    response = request_text(
+        build_batch_prompt(inputs, cfg), cfg, batched=True, cancelled=cancelled
+    )
     results = json.loads(response, object_pairs_hook=unique_json_object)
     if not isinstance(results, dict):
         raise ValueError("Expected a JSON object with batch results")
+    return results
 
-    generated = []
-    for row_id, (note, inputs) in enumerate(prepared, 1):
-        result = results.get(str(row_id))
-        if isinstance(result, str):
-            try:
-                generated.append(
-                    (note, text_output(note, inputs, output_field, result))
-                )
-            except ValueError:
-                continue
-    return generated
+
+def prepare_text_batch(col, ids, cfg):
+    prepared = []
+    for nid in ids:
+        try:
+            note = col.get_note(nid)
+            if cfg["output_field"] in note.keys():
+                prepared.append((note, read_text_inputs(note, cfg)))
+        except (NotFoundError, KeyError, ValueError):
+            continue
+    return prepared
+
+
+def match_text_results(prepared, answers, output_field):
+    results = []
+    for row_id, (note, fields) in enumerate(prepared, 1):
+        answer = answers.get(str(row_id))
+        if not isinstance(answer, str):
+            continue
+        try:
+            value = text_output(note, fields, output_field, answer)
+        except ValueError:
+            continue
+        results.append((note, value))
+    return results
+
+
+# Each batch reports all attempted notes and just the successful replacements.
+BatchStream = Generator[tuple[int, list[tuple[Note, str]]], None, None]
+
+
+def text_batches(col, note_ids, cfg) -> BatchStream:
+    """Bound in-flight requests and resolve each row against its own input batch."""
+    size = TEXT_BATCH_SIZE if cfg["batch_text_requests"] else 1
+    cancelled = Event()
+    pool = ThreadPoolExecutor(max_workers=TEXT_WORKERS)
+    pending = {}
+    offset = 0
+    try:
+        while pending or offset < len(note_ids):
+            while offset < len(note_ids) and len(pending) < TEXT_WORKERS:
+                if progress_cancelled():
+                    return
+                ids = note_ids[offset : offset + size]
+                offset += len(ids)
+                prepared = prepare_text_batch(col, ids, cfg)
+                if not prepared:
+                    yield len(ids), []
+                    continue
+
+                inputs = [fields for _, fields in prepared]
+                job = pool.submit(generate_text_batch, inputs, cfg, cancelled)
+                pending[job] = (len(ids), prepared)
+
+            if not pending or progress_cancelled():
+                return
+            done, _ = wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
+            for job in done:
+                if progress_cancelled():
+                    return
+                count, prepared = pending.pop(job)
+                try:
+                    answers = job.result()
+                except Exception:
+                    yield count, []
+                    continue
+                yield count, match_text_results(prepared, answers, cfg["output_field"])
+    finally:
+        cancelled.set()
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
+def image_batches(col, note_ids, cfg) -> BatchStream:
+    for nid in note_ids:
+        if progress_cancelled():
+            return
+        try:
+            note = col.get_note(nid)
+            if cfg["output_field"] not in note.keys():
+                raise KeyError(cfg["output_field"])
+            value = generate_output(note, cfg)
+        except Exception:
+            yield 1, []
+        else:
+            yield 1, [(note, value)]
 
 
 def image_bytes_from_response(payload: dict) -> bytes:
@@ -482,16 +571,14 @@ class GptPanel(FieldMapping):
         self.instructions_edit.setMinimumHeight(72)
         self.instructions_edit.setMaximumHeight(110)
 
-        # Keep drafts separate when switching modes within this dialog.
-        self.drafts = {
-            "text": ("", default_instructions("", "text")),
-            "image": ("", default_instructions("", "image")),
-        }
-        self.drafts[self._mode] = (
-            cfg["output_field"],
-            cfg.get("instructions")
-            or default_instructions(cfg["output_field"], self._mode),
-        )
+        # Older installations store only the active mode's field and instructions.
+        self.drafts = {}
+        for mode in GPT_MODES:
+            saved = cfg if mode == self._mode else cfg.get("other_draft", {})
+            field = saved.get("output_field", "")
+            self.drafts[mode] = (
+                field, saved.get("instructions", default_instructions(field, mode))
+            )
 
         self.api_key_edit = QLineEdit(cfg.get("api_key", ""))
         self.api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
@@ -558,12 +645,16 @@ class GptPanel(FieldMapping):
         )
         self.changed.emit()
 
+    def remember_draft(self):
+        # A different note type can temporarily hide the saved destination.
+        self.drafts[self._mode] = (
+            self.output_combo.currentText() or self.drafts[self._mode][0],
+            self.instructions_edit.toPlainText(),
+        )
+
     def set_mode(self, mode):
         if mode != self._mode:
-            self.drafts[self._mode] = (
-                self.output_combo.currentText(),
-                self.instructions_edit.toPlainText(),
-            )
+            self.remember_draft()
             self._mode = mode
             self._show_draft()
 
@@ -626,6 +717,24 @@ class GptPanel(FieldMapping):
             )
         return updates
 
+    def preferences(self):
+        self.remember_draft()
+        other = "image" if self._mode == "text" else "text"
+        field, instructions = self.drafts[other]
+        return {
+            "output_mode": self._mode,
+            "output_field": self.drafts[self._mode][0],
+            "instructions": self.drafts[self._mode][1],
+            "other_draft": {"output_field": field, "instructions": instructions},
+            "api_key": self.api_key_edit.text().strip(),
+            "input_fields": self.selected_inputs(),
+            "input_field": self.input_combo.currentText(),
+            "batch_text_requests": self.batch_checkbox.isChecked(),
+            "model": self.model_edit.text().strip() or DEFAULTS["model"],
+            "image_model": self.image_model_edit.text().strip() or DEFAULTS["image_model"],
+            "system_prompt": self.system_edit.toPlainText(),
+        }
+
 
 class ProcessCardsDialog(QDialog):
     def __init__(self, parent, names, count, cfg):
@@ -658,6 +767,11 @@ class ProcessCardsDialog(QDialog):
         self.audio = FieldMapping(names, cfg.get("phonon") or {"output_field": "Audio"})
         layout.addWidget(self.gpt)
         layout.addWidget(self.audio)
+        self.tag_edit = QLineEdit(cfg.get("processed_tag", ""))
+        self.tag_edit.setPlaceholderText("Optional")
+        tag_form = QFormLayout()
+        tag_form.addRow("Tag on success", self.tag_edit)
+        layout.addLayout(tag_form)
         self.notice = QLabel()
         self.notice.setWordWrap(True)
         self.notice.setTextFormat(Qt.TextFormat.PlainText)
@@ -686,7 +800,40 @@ class ProcessCardsDialog(QDialog):
         self.gpt.advanced_toggle.toggled.connect(self.adjustSize)
         self.audio.changed.connect(self.refresh)
         self.gpt.changed.connect(self.refresh)
+        self.tag_edit.textChanged.connect(self.refresh)
         self.switch_mode()
+        self.initial_preferences = self.preferences()
+        self.finished.connect(self.save_preferences)
+
+    def preferences(self):
+        return {
+            **self.gpt.preferences(),
+            "last_mode": self.mode(),
+            "processed_tag": self.tag_edit.text().strip(),
+            "phonon": {
+                "input_field": self.audio.input_combo.currentText(),
+                "output_field": self.audio.output_combo.currentText(),
+            },
+        }
+
+    def save_preferences(self, result):
+        current = self.preferences()
+        # Avoid replacing saved mappings with fallbacks on unrelated note types.
+        changes = {
+            key: value for key, value in current.items()
+            if value != self.initial_preferences[key]
+        }
+        if "output_mode" in changes:
+            for key in ("output_field", "instructions", "other_draft"):
+                changes[key] = current[key]
+        if result == QDialog.DialogCode.Accepted:
+            changes["last_mode"] = self.mode()
+            if self.mode() == "audio":
+                changes["phonon"] = current["phonon"]
+            else:
+                changes.update(self.gpt.settings())
+        if changes:
+            save_config(changes)
 
     def mode(self):
         return next(key for key, button in self.modes.items() if button.isChecked())
@@ -706,12 +853,15 @@ class ProcessCardsDialog(QDialog):
         panel = self.audio if self.mode() == "audio" else self.gpt
         was_hidden = self.notice.isHidden()
         try:
+            if re.search(r"\s", self.tag_edit.text().strip()):
+                raise ValueError("Enter one tag without spaces.")
             panel.validate()
         except ValueError as exc:
             self.notice.setText(str(exc))
             # The empty destination already has a “Choose a field” placeholder.
             self.notice.setVisible(
                 bool(panel.output_combo.currentText())
+                or bool(self.tag_edit.text().strip())
                 or (panel is self.gpt and not self.gpt.api_key_edit.text().strip())
             )
             self.generate.setEnabled(False)
@@ -733,7 +883,7 @@ def process_cards(
 
     mode = gpt_output_mode(cfg)
     kind = MODE_PROGRESS_LABEL[mode]
-    batch_size = TEXT_BATCH_SIZE if mode == "text" and cfg["batch_text_requests"] else 1
+    tag = cfg.get("processed_tag", "").strip()
     output_field = cfg["output_field"]
 
     def start_progress() -> None:
@@ -751,40 +901,26 @@ def process_cards(
 
     run_on_main(start_progress)
     ok, err = 0, 0
+    generate = text_batches if mode == "text" else image_batches
+    batches = generate(col, note_ids, cfg)
     try:
-        for offset in range(0, total, batch_size):
-            if progress_cancelled():
-                return ok, err, True
-
-            batch = [
-                col.get_note(nid) for nid in note_ids[offset : offset + batch_size]
-            ]
-            try:
-                if len(batch) == 1:
-                    note = batch[0]
-                    if output_field not in note.keys():
-                        raise KeyError(output_field)
-                    results = [(note, generate_output(note, cfg))]
-                else:
-                    results = generate_text_batch(batch, cfg)
-            except Exception:
-                results = []
-
+        for count, results in batches:
             if mode == "text" and progress_cancelled():
                 return ok, err, True
-
-            err += len(batch) - len(results)
+            err += count - len(results)
             for note, value in results:
+                if mode == "text" and progress_cancelled():
+                    return ok, err, True
                 try:
                     note[output_field] = value
+                    if tag:
+                        note.add_tag(tag)
                     col.update_note(note)
                     ok += 1
                 except Exception:
                     err += 1
 
-            current = offset + len(batch)
-
-            def update_progress(i: int = current) -> None:
+            def update_progress(i: int = ok + err) -> None:
                 if mw:
                     mw.progress.update(
                         label=f"Generating {kind} ({i}/{total})…",
@@ -793,8 +929,9 @@ def process_cards(
                     )
 
             run_on_main(update_progress)
-        return ok, err, False
+        return ok, err, ok + err < total
     finally:
+        batches.close()
         run_on_main(finish_progress)
 
 
@@ -818,12 +955,13 @@ def on_browser_menu(browser_window: browser.Browser, menu: QMenu) -> None:
         dialog.finished.connect(dialog.deleteLater)
         if not dialog.exec():
             return
+        tag = dialog.tag_edit.text().strip()
         if dialog.mode() == "audio":
-            run_phonon(browser_window, note_ids, dialog.audio.settings(), save_config)
+            run_phonon(browser_window, note_ids, dialog.audio.settings(), tag)
             return
 
         run_config = dialog.gpt.settings()
-        save_config(run_config)
+        run_config["processed_tag"] = tag
 
         def op(col):
             return process_cards(col, note_ids, run_config)

@@ -123,7 +123,7 @@ def _voice_note(note, media, settings, speak, progress):
 
 
 def process_notes(
-    col, note_ids, settings: Settings, speak, progress: Progress
+    col, note_ids, settings: Settings, speak, progress: Progress, processed_tag: str = ""
 ) -> Report:
     """Save completed notes in chunks and keep the whole operation undoable."""
     settings.validate()
@@ -149,6 +149,8 @@ def process_notes(
         try:
             note = col.get_note(nid)
             _voice_note(note, col.media, settings, speak, progress)
+            if processed_tag:
+                note.add_tag(processed_tag)
         except CancelledError:
             report.cancelled = True
             break

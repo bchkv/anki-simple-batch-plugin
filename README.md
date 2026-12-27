@@ -8,6 +8,10 @@ In **Browse**, select cards or notes, right-click, and choose **Process cards…
 
 **Each result replaces the entire output field.** The dialog lists only fields shared by all selected notes.
 
+Enter an optional **Tag on success** such as `GPT::Examples` to mark updated notes in any mode. Existing tags stay in place. Leave the field blank to skip tagging.
+
+You can close the dialog without starting a run. It remembers your settings, including separate instructions and output fields for Text and Image.
+
 ## Audio
 
 Install [uv](https://docs.astral.sh/uv/getting-started/installation/) once (`brew install uv` on macOS with Homebrew). The first run downloads [Phonon](https://huggingface.co/gradium/phonon-31m-en), which generates US English MP3s on your computer. No API key or per-clip fees.
